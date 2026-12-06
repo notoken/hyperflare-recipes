@@ -279,10 +279,13 @@
     atomic-reduction paths: component bounds on matched operands and measured
     repeatability. See core-design.md.
 
-[ ] Update the FlashInfer pin once PagedMqaPlan.run forwards the prepared grid_x
-    and sched_counters to logits_bindings with explicit operands. Re-export
-    GLM-5.3 Flash FP4-Local on SM103 at TP1 with 8192-token prefill and 64 active
-    requests, and verify the packed core through native serving.
+[ ] Qualify GLM-5.3 Flash FP4-Local from locked dependencies. FlashInfer must
+    forward the prepared grid_x and sched_counters to logits_bindings when
+    PagedMqaPlan.run receives explicit operands, and allocate the CuTe-DSL GEMM
+    unit scale through the active persistent device-constant allocator. The GLM
+    tuning fixtures also need the retired-pool lifetime fix in recipes PR #202.
+    Re-export on SM103 at TP1 with 8192-token prefill, 64 active requests, vision
+    and five MTP draft tokens, then verify the packed core through native serving.
 
 [ ] Qualify glm-5.3-flash-nvfp4 at TP1 and TP2 and on SM103 and SM121; only TP4 on
     SM120 has been qualified. Run the CUDA-gated tests (FLARE_RUN_CUDA_TESTS=1) in
