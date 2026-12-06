@@ -44,7 +44,7 @@ from b12x.attention.qsa import (
 )
 from b12x.preparation import PreparedCall
 
-from hyperflare_recipes.components.collectives import PreparedAllGather
+from hyperflare_recipes.components.collectives import PreparedAllGather, _roce
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer
@@ -54,6 +54,10 @@ GROUP_BUDGET = 512
 COMPRESS_RATIO = 4
 COMPRESSED_PAGE_SIZE = 16
 SELECTION_WIDTH = 2051
+DECODE_MAX_ROWS = 128
+PREFILL_MIN_ROWS = 512
+DECODE_GATHER_COLUMNS = GROUP_BUDGET * 4  # 512 fp32 + 512 int32 viewed as 2048 bf16
+PREFILL_GATHER_COLUMNS = GROUP_BUDGET * 2  # 512 int32 viewed as 1024 bf16
 # Covers 32,768 groups (128k context) + 512 carry slots in a single pass for 4096 rows.
 SM120_PREFILL_SCORE_WORKSPACE_BYTES = (32768 + GROUP_BUDGET) * 4096 * 4
 
@@ -79,6 +83,25 @@ _FULL_DYNAMIC_FIELDS = (
     "num_accepted_tokens",
     "is_prefilling",
 )
+
+
+def sharded_decode_max_rows(*, context: int, max_rows: int, world_size: int) -> int:
+    """Return the per-rank row cap for group-split QSA decode gathers, or 0 when ineligible."""
+    page_size = COMPRESSED_PAGE_SIZE * COMPRESS_RATIO
+    if world_size in (2, 4) and context % (page_size * world_size) == 0:
+        return min(DECODE_MAX_ROWS, max_rows)
+    return 0
+
+
+def sharded_prefill_max_rows(*, prefill_chunk_size: int, world_size: int) -> int:
+    """Return the per-rank row cap for row-split QSA prefill gathers, or 0 when ineligible."""
+    if (
+        world_size in (2, 4)
+        and prefill_chunk_size >= PREFILL_MIN_ROWS
+        and prefill_chunk_size % (ROW_BLOCK * world_size) == 0
+    ):
+        return prefill_chunk_size // world_size
+    return 0
 
 
 def _scratch_view(storage: torch.Tensor, *, offset_bytes: int, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
@@ -474,10 +497,13 @@ class PreparedShardedQSA:
         self.device = attention.scratch.query.device
         self.plan = attention.plan
         self.selection_only = attention.sparse is not None
+        # RoCE collectives must all be captured on one stream, so group-split QSA
+        # runs serially on the main stream when gathering over RoCE.
         self.overlap = (
             mode == "group"
             and isinstance(workspace, ScratchArena)
             and workspace.overlap
+            and not _roce(gather_runtime)
         )
         self.stream = workspace.auxiliary_stream if self.overlap else None
         self.stream_handle = self.stream.cuda_stream if self.stream is not None else 0
@@ -498,7 +524,7 @@ class PreparedShardedQSA:
             indices = (blocks[:, None] * ROW_BLOCK + torch.arange(ROW_BLOCK, dtype=torch.int64)[None, :]).reshape(-1)
             self.row_indices = persistent_copy(indices.to(self.device))
             select_table_width = self.table_width
-            send_cols = GROUP_BUDGET * 2  # 512 int32 viewed as 1024 bf16
+            send_cols = PREFILL_GATHER_COLUMNS
         else:
             if self.table_width % world_size:
                 raise ValueError("group-split QSA selection requires context pages divisible by world_size")
@@ -506,7 +532,7 @@ class PreparedShardedQSA:
             self.select_context = self.context // world_size
             self.row_indices = None
             select_table_width = self.table_width // world_size
-            send_cols = GROUP_BUDGET * 4  # 512 fp32 + 512 int32 viewed as 2048 bf16
+            send_cols = DECODE_GATHER_COLUMNS
 
         # Build selection-only QSA plan with identical Caps/QsaQuery across all ranks.
         score_ws = sharded_score_workspace_bytes(self.local_rows, self.select_context, self.device)
@@ -1106,13 +1132,17 @@ class PreparedShardedQSA:
         del select_workspace
         return common_constants, send
 
-    def finish_row_runtime(self, bindings, dynamic, common_constants, send, full_workspace_bytes, *,
-                           gather_dependencies=()):
-        """Gather row-split group IDs, expand positions, and run sparse attention."""
+    def gather_row_runtime(self, send, *, gather_dependencies=()):
+        """Gather row-split selected group IDs across tensor-parallel ranks."""
         if self.mode != "row":
-            raise ValueError("finish_row_runtime requires row-split QSA sharding")
-        device = send.device
-        gathered = self.gather(send, dependencies=gather_dependencies)
+            raise ValueError("gather_row_runtime requires row-split QSA sharding")
+        return self.gather(send, dependencies=gather_dependencies)
+
+    def attend_row_runtime(self, bindings, dynamic, common_constants, gathered, full_workspace_bytes):
+        """Expand gathered group IDs into token positions and run sparse attention."""
+        if self.mode != "row":
+            raise ValueError("attend_row_runtime requires row-split QSA sharding")
+        device = gathered.device
         selected_positions = bindings["selected_positions"]
         gathered_ids = gathered.view(torch.int32)
         _launch(
@@ -1136,6 +1166,12 @@ class PreparedShardedQSA:
                 dynamic["query"], dynamic["request_ids"], dynamic["query_positions"],
             ]
             _qsa_attend_selected_op(attend_reads, bindings["output"], attend_workspace, self.handle)
+
+    def finish_row_runtime(self, bindings, dynamic, common_constants, send, full_workspace_bytes, *,
+                           gather_dependencies=()):
+        """Gather row-split group IDs, expand positions, and run sparse attention."""
+        gathered = self.gather_row_runtime(send, gather_dependencies=gather_dependencies)
+        self.attend_row_runtime(bindings, dynamic, common_constants, gathered, full_workspace_bytes)
 
     def __call__(self, source, bindings, dynamic, full_workspace_bytes):
         if self.mode == "row":

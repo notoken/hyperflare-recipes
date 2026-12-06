@@ -15,7 +15,7 @@ from b12x.attention import paged_kv_write, qsa
 from b12x.preparation import PreparationSession, PreparedCall
 
 from hyperflare_recipes.components import sm103
-from hyperflare_recipes.components.head_norm_rope import qk_head_norm_mrope
+from hyperflare_recipes.components.head_norm_rope import k_head_norm_mrope, qk_head_norm_mrope
 from hyperflare_recipes.components.sm103_sparse_attention import PARTIAL_ROWS, SPLIT_ROWS, PreparedSparseAttention
 from hyperflare_recipes.components.linear import ParallelProjections, QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.fixtures import qsa as qsa_fixtures
@@ -31,6 +31,78 @@ from ignition.preparation.persistent import persistent_copy, persistent_empty, p
 # positions across programs, which verification rounds (at most batch x width rows) need. Larger
 # prefill chunks use the row-per-program Triton kernel; at 128 rows it would leave the GPU nearly idle.
 _SPARSE_ATTENTION_MIN_ROWS = 512
+
+# Prefill chunks of at least this width use KV-only / index-K-only weight slices and K-only MRoPE
+# under cache_only=True. Speculative verification absorption runs at <= 128 tokens and keeps full
+# projections so its BF16 GEMV config remains bit-identical to full MTP execution.
+_CACHE_ONLY_KV_MIN_TOKENS = 512
+
+
+def _slice_linear_weight_rows(weight, row_start: int, row_end: int):
+    """Return a zero-copy [row_start:row_end] row slice of a linear weight, or None if unsupported."""
+    if row_start < 0 or row_end <= row_start:
+        return None
+    if isinstance(weight, torch.Tensor):
+        if weight.ndim != 2 or row_end > weight.shape[0] or not weight.is_contiguous():
+            return None
+        sliced = weight[row_start:row_end]
+        if sliced.device.type == "cuda" and sliced.data_ptr() % 16:
+            return None
+        return sliced
+    from b12x.gemm import blockscaled
+    from b12x.quantization import mxfp8
+
+    if not isinstance(weight, blockscaled.MXFP8LinearWeight):
+        return None
+    packed = weight.weight
+    if (
+        packed.values_tiled is not None
+        or row_start % 128 != 0
+        or row_end % 128 != 0
+        or row_end > weight.out_features
+        or packed.values.ndim != 2
+        or packed.values.shape != (weight.out_features, weight.padded_in_features)
+        or not packed.values.is_contiguous()
+        or packed.scale_mma.device.type != "cuda"
+    ):
+        return None
+    sub_rows = row_end - row_start
+    sub_values = packed.values[row_start:row_end]
+    if sub_values.data_ptr() % 16:
+        return None
+    physical = mxfp8.dense_scale_storage(packed.scale_mma)
+    t0, t1 = row_start // 128, row_end // 128
+    if t1 > physical.shape[1]:
+        return None
+    sub_phys = physical[:, t0:t1, :, :, :, :].view(
+        1, t1 - t0, physical.shape[2], 32, 4, 4
+    )
+    sub_scale_mma = mxfp8.dense_scale_view_from_storage(
+        sub_phys, sub_rows, weight.padded_in_features
+    )
+    sub_scale_rows = None
+    if packed.scale_rows is not None:
+        if (
+            packed.scale_rows.ndim != 3
+            or packed.scale_rows.shape[0] != 1
+            or packed.scale_rows.shape[1] < row_end
+            or not packed.scale_rows.is_contiguous()
+        ):
+            return None
+        sub_scale_rows = packed.scale_rows[:, row_start:row_end, :].view(
+            1, sub_rows, packed.scale_rows.shape[2]
+        )
+    return blockscaled.MXFP8LinearWeight(
+        weight=mxfp8.MXFP8Rows(
+            values=sub_values,
+            scale_rows=sub_scale_rows,
+            scale_mma=sub_scale_mma,
+            values_tiled=None,
+        ),
+        in_features=weight.in_features,
+        padded_in_features=weight.padded_in_features,
+        out_features=sub_rows,
+    )
 
 
 @dataclass(frozen=True)
@@ -182,22 +254,32 @@ class QSAScratch:
     partial_lse: torch.Tensor
 
     @classmethod
-    def allocate(cls, tokens: int, device: torch.device, *, world_size=1, output=None) -> QSAScratch:
+    def allocate(
+        cls,
+        tokens: int,
+        device: torch.device,
+        *,
+        world_size: int = 1,
+        output=None,
+        q_heads: int = 24,
+        kv_heads: int = 2,
+        hidden_size: int = 2560,
+    ) -> QSAScratch:
         if tokens <= 0:
             raise ValueError("QSA token capacity must be positive")
         def zeros(*shape, dtype=torch.bfloat16):
             return torch.zeros(shape, device=device, dtype=dtype)
-        q_heads, kv_heads = 24 // world_size, max(1, 2 // world_size)
-        q_width, kv_width = q_heads * 512, kv_heads * 256
+        local_q, local_kv = q_heads // world_size, max(1, kv_heads // world_size)
+        q_width, kv_width = local_q * 512, local_kv * 256
         qkv = zeros(tokens, q_width + 2 * kv_width)
         partial_rows = PARTIAL_ROWS if sm103.is_sm103(device) else 0
         return cls(qkv[:, :q_width], qkv[:, q_width:q_width + kv_width], qkv[:, q_width + kv_width:],
-                   zeros(tokens, 640), zeros(tokens, q_heads, 256), zeros(tokens, kv_heads, 256),
-                   zeros(tokens, q_heads, 256),
+                   zeros(tokens, 640), zeros(tokens, local_q, 256), zeros(tokens, local_kv, 256),
+                   zeros(tokens, local_q, 256),
                    zeros(tokens, 2051, dtype=torch.int32).fill_(-1),
-                   zeros(tokens, q_heads * 256), zeros(tokens, 2560) if output is None else output, qkv,
-                   zeros(partial_rows, q_heads, 256, dtype=torch.float32),
-                   zeros(partial_rows, q_heads, dtype=torch.float32))
+                   zeros(tokens, local_q * 256), zeros(tokens, hidden_size) if output is None else output, qkv,
+                   zeros(partial_rows, local_q, 256, dtype=torch.float32),
+                   zeros(partial_rows, local_q, dtype=torch.float32))
 
     def rows(self, tokens: int) -> QSAScratch:
         whole = ("partial", "partial_lse")
@@ -234,7 +316,7 @@ class PreparedAttention:
                  projection_workspace: ScratchArena | torch.Tensor | None = None,
                  max_cache_pages: int | None = None, cache_only: bool = False,
                  shard=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
-                 coordinator=None) -> None:
+                 coordinator=None, input_encoded=None) -> None:
         self.q_heads, self.kv_heads = scratch.query.shape[1], scratch.key.shape[1]
         self.cache_only = cache_only
         self.module, self.scratch, self.state = module, scratch, state
@@ -256,7 +338,7 @@ class PreparedAttention:
             )
         self._qk_norm_zero_centered = isinstance(q_norm, Qwen4ExpTextRMSNorm)
         if source.shape != scratch.output.shape or source.dtype != torch.bfloat16:
-            raise ValueError("QSA source must match BF16 [token_capacity, 2560] output")
+            raise ValueError(f"QSA source must match BF16 {tuple(scratch.output.shape)} output")
         if bool((metadata.request_ids != -1).any().item()) or bool((metadata.slot_mapping != -1).any().item()):
             raise ValueError("QSA preparation requires inactive request and cache-write rows")
         batch, table_width = metadata.main_block_table.shape
@@ -278,7 +360,7 @@ class PreparedAttention:
         # SM103 sizes score_workspace_bytes to cover the full context; unsharded SM120 keeps
         # b12x's default 128 MiB score workspace.
         score_workspace = (
-            None if use_sharded
+            None if use_sharded or cache_only
             else max(self.tokens * (context // 4) * 4, 128 << 20) if sm103.is_sm103(source.device)
             else None
         )
@@ -295,19 +377,75 @@ class PreparedAttention:
         if rotary.cos.shape[0] < context:
             raise ValueError("rotary table capacity must cover the admitted context")
         self.projections = {}
+
+        q_width = self.q_heads * 512
+        kv_width = self.kv_heads * 256
+        kv_only_prefill = cache_only and self.tokens >= _CACHE_ONLY_KV_MIN_TOKENS
+        self._kv_only_mrope = kv_only_prefill
+        self._kv_only_proj = False
+        self._index_k_only_proj = False
+
+        qkv_weight = weights["qkv_proj"]
+        qkv_output = scratch.projected_qkv
+        if (
+            kv_only_prefill
+            and scratch.projected_qkv.is_contiguous()
+            and scratch.projected_qkv.shape == (self.tokens, q_width + 2 * kv_width)
+        ):
+            sliced_kv = _slice_linear_weight_rows(qkv_weight, q_width, q_width + 2 * kv_width)
+            if sliced_kv is not None:
+                qkv_weight = sliced_kv
+                qkv_output = scratch.projected_qkv.view(-1)[: self.tokens * 2 * kv_width].view(
+                    self.tokens, 2 * kv_width
+                )
+                self._kv_only_proj = True
+
+        index_weight = weights["indexer.index_qk_proj"]
+        index_output = scratch.projected_index
+        self.index_query = scratch.projected_index[:, :512].view(self.tokens, 4, 128)
+        self.index_key = scratch.projected_index[:, 512:]
+        if (
+            kv_only_prefill
+            and scratch.projected_index.is_contiguous()
+            and scratch.projected_index.shape == (self.tokens, 640)
+        ):
+            sliced_index_k = _slice_linear_weight_rows(index_weight, 512, 640)
+            if sliced_index_k is not None:
+                index_weight = sliced_index_k
+                # Partition scratch.projected_index into disjoint contiguous [tokens, 128] and
+                # [tokens, 4, 128] buffers so qsa.plan captures the exact runtime strides.
+                flat_index = scratch.projected_index.view(-1)
+                index_output = flat_index[: self.tokens * 128].view(self.tokens, 128)
+                self.index_key = index_output
+                self.index_query = flat_index[self.tokens * 128 :].view(self.tokens, 4, 128)
+                self._index_k_only_proj = True
+
+        from b12x.gemm.blockscaled import MXFP8LinearWeight
+
+        self._input_encoded_keys: frozenset[str] = frozenset()
+        if (
+            input_encoded is not None
+            and not sm103.is_sm103(source.device)
+            and isinstance(qkv_weight, MXFP8LinearWeight)
+            and isinstance(index_weight, MXFP8LinearWeight)
+        ):
+            self._input_encoded_keys = frozenset(("qkv_proj", "indexer.index_qk_proj"))
+        self.accepts_input_encoded = bool(self._input_encoded_keys)
+        self.all_inputs_encoded = len(self._input_encoded_keys) == 2
+
         def projection(source, weight, output, key):
             if isinstance(weight, torch.Tensor):
                 return UnquantizedProjection(source, weight, output, session=session, name=f"{name}.{key}")
             return QuantizedProjection(source, weight, output, session=session,
-                                       name=f"{name}.{key}", activation_mode="auto", workspace=projection_workspace)
+                                       name=f"{name}.{key}", activation_mode="auto", workspace=projection_workspace,
+                                       encoded=input_encoded if key in self._input_encoded_keys else None)
 
-        for key, output in (("qkv_proj", scratch.projected_qkv),
-                            ("indexer.index_qk_proj", scratch.projected_index)):
-            self.projections[key] = projection(source, weights[key], output, key)
+        self.projections["qkv_proj"] = projection(source, qkv_weight, qkv_output, "qkv_proj")
+        self.projections["indexer.index_qk_proj"] = projection(
+            source, index_weight, index_output, "indexer.index_qk_proj"
+        )
         if not cache_only:
             self.projections["o_proj"] = projection(scratch.gated, weights["o_proj"], scratch.output, "o_proj")
-        self.index_query = scratch.projected_index[:, :512].view(self.tokens, 4, 128)
-        self.index_key = scratch.projected_index[:, 512:]
         self.binding_kwargs = {
             **{field: getattr(state, field) for field in state.__dataclass_fields__},
             **{field: getattr(metadata, field) for field in
@@ -320,9 +458,10 @@ class PreparedAttention:
                     "rope_positions": metadata.rope_positions, "index_query": self.index_query,
                     "raw_index_key": self.index_key}
         self.plan = qsa.plan(caps, invocation=qsa.invocation_from_tensors(caps, **operands))
+        k_descale = weights["k_scale"] if "k_scale" in weights else persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device))
+        v_descale = weights["v_scale"] if "v_scale" in weights else persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device))
         self.binding_kwargs.update(output=scratch.attended, selected_positions=scratch.selected_positions,
-            k_descale=persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device)),
-            v_descale=persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device)))
+            k_descale=k_descale, v_descale=v_descale)
         self.workspace = workspace
 
         def prepare(materialized):
@@ -344,7 +483,12 @@ class PreparedAttention:
         self.writer = paged_kv_write.plan(paged_kv_write.Caps(device=source.device,
             num_kv_heads=self.kv_heads, head_dim_k=256, head_dim_v=256, page_size=page_size,
             kv_dtype=state.main_k_cache.dtype))
-        self.write_kwargs = {"key": scratch.key, "value": scratch.projected_v.view(self.tokens, self.kv_heads, 256),
+        value_output = (
+            qkv_output[:, kv_width:].view(self.tokens, self.kv_heads, 256)
+            if self._kv_only_proj
+            else scratch.projected_v.view(self.tokens, self.kv_heads, 256)
+        )
+        self.write_kwargs = {"key": scratch.key, "value": value_output,
                              "k_cache": state.main_k_cache, "v_cache": state.main_v_cache,
                              "slot_mapping": metadata.slot_mapping,
                              "k_scale": self.binding_kwargs["k_descale"],
@@ -360,7 +504,8 @@ class PreparedAttention:
         # overlaps QKV production, keep b12x's attention. Without stream overlap those rows
         # run the same kernels serially.
         self.sparse = None
-        if (not cache_only and (use_sharded or not concurrent) and sm103.is_sm103(source.device)
+        if (not cache_only and "k_scale" not in weights and "v_scale" not in weights and (use_sharded or not concurrent)
+                and sm103.is_sm103(source.device)
                 and (self.tokens > _SPARSE_ATTENTION_MIN_ROWS or self.tokens <= SPLIT_ROWS)):
             self.sparse = PreparedSparseAttention(scratch.query, state.main_k_cache, state.main_v_cache,
                 scratch.selected_positions, metadata.main_block_table, metadata.request_ids,
@@ -379,15 +524,16 @@ class PreparedAttention:
                 self.projections["qkv_proj"], self.projections["indexer.index_qk_proj"],
                 session=session, workspace=workspace,
             )
-            if (use_sharded and isinstance(workspace, ScratchArena) and workspace.overlap
-                and workspace is projection_workspace and qsa_shard_mode == "group"
+            if (self.sharded is not None and self.sharded.overlap
+                and not self.accepts_input_encoded and workspace is projection_workspace
                 and ParallelProjections.supports(
                     self.projections["qkv_proj"], self.projections["indexer.index_qk_proj"]
                 ))
             else None
         )
         self.concurrent = (ConcurrentAttention(self, session=session, workspace=workspace)
-                           if not use_sharded and concurrent and workspace.overlap else None)
+                           if not use_sharded and not self.accepts_input_encoded and concurrent and workspace.overlap
+                           else None)
 
     def dynamic(self) -> dict:
         return {"query": self.scratch.query, "index_query": self.index_query,
@@ -463,17 +609,23 @@ class PreparedAttention:
         )
         return query, gate, key, value
 
-    def pre_gather_runtime(self, source: torch.Tensor, metadata) -> RowGatherStage:
+    def _call_input_proj(self, key: str, source: torch.Tensor, input_encoded_bases):
+        proj = self.projections[key]
+        if input_encoded_bases is not None and key in self._input_encoded_keys:
+            return proj(source, encoded_bases=input_encoded_bases)
+        return proj(source)
+
+    def pre_gather_runtime(self, source: torch.Tensor, metadata, *, input_encoded_bases=None) -> RowGatherStage:
         """Run local QKV/index projections, KV/compressed cache updates, and row-split selection."""
         if self.cache_only or self.sharded is None or self.sharded.mode != "row":
             raise ValueError("pre_gather_runtime requires non-cache-only row-split QSA")
-        projected_index = self.projections["indexer.index_qk_proj"](source)
-        projected_qkv = self.projections["qkv_proj"](source)
+        projected_index = self._call_input_proj("indexer.index_qk_proj", source, input_encoded_bases)
+        projected_qkv = self._call_input_proj("qkv_proj", source, input_encoded_bases)
         query, gate, key, value = self._prepare_qkv_runtime(projected_qkv, metadata)
         paged_kv_write.run(self.writer, key=key, value=value, k_cache=self.state.main_k_cache,
             v_cache=self.state.main_v_cache, slot_mapping=metadata.slot_mapping,
             k_scale=self.constants["k_descale"], v_scale=self.constants["v_descale"])
-        attended = torch.empty((self.tokens, self.q_heads, 256), dtype=source.dtype, device=source.device)
+        attended = torch.empty((self.tokens, self.q_heads, 256), dtype=torch.bfloat16, device=source.device)
         selected = torch.empty((self.tokens, 2051), dtype=torch.int32, device=source.device)
         bindings = {**self.constants, "main_block_table": metadata.main_block_table,
             "compressed_block_table": metadata.compressed_block_table,
@@ -486,11 +638,14 @@ class PreparedAttention:
         common_constants, send = self.sharded.select_row_runtime(source, bindings, dynamic, self.workspace_bytes)
         return RowGatherStage(gate, query, metadata, bindings, dynamic, common_constants, send)
 
-    def post_gather_runtime(self, stage: RowGatherStage, *, gather_dependencies=()) -> torch.Tensor:
-        """Complete row-split group gather, sparse attention, gating, and output projection."""
-        self.sharded.finish_row_runtime(
-            stage.bindings, stage.dynamic, stage.common_constants, stage.send,
-            self.workspace_bytes, gather_dependencies=gather_dependencies,
+    def gather_row_runtime(self, stage: RowGatherStage, *, gather_dependencies=()) -> torch.Tensor:
+        """Complete only the cross-rank row-split group-ID gather."""
+        return self.sharded.gather_row_runtime(stage.send, gather_dependencies=gather_dependencies)
+
+    def attend_project_runtime(self, stage: RowGatherStage, gathered: torch.Tensor) -> torch.Tensor:
+        """Expand gathered group IDs, run sparse attention, output gate, and output projection."""
+        self.sharded.attend_row_runtime(
+            stage.bindings, stage.dynamic, stage.common_constants, gathered, self.workspace_bytes,
         )
         attended = stage.bindings["output"]
         if self.sparse is not None:
@@ -502,26 +657,80 @@ class PreparedAttention:
         output.masked_fill_((stage.metadata.request_ids < 0)[:, None], 0)
         return output
 
-    def __call__(self, source: torch.Tensor, metadata) -> torch.Tensor | None:
-        if not self.cache_only and self.sharded is not None and self.sharded.mode == "row":
-            return self.post_gather_runtime(self.pre_gather_runtime(source, metadata))
+    def post_gather_runtime(self, stage: RowGatherStage, *, gather_dependencies=()) -> torch.Tensor:
+        """Complete row-split group gather, sparse attention, gating, and output projection."""
+        gathered = self.gather_row_runtime(stage, gather_dependencies=gather_dependencies)
+        return self.attend_project_runtime(stage, gathered)
+
+    def __call__(self, source: torch.Tensor, metadata, *, input_encoded_bases=None) -> torch.Tensor | None:
+        if self.cache_only:
+            projected_index = self._call_input_proj("indexer.index_qk_proj", source, input_encoded_bases)
+            projected_qkv = self._call_input_proj("qkv_proj", source, input_encoded_bases)
+            if self._kv_only_mrope:
+                kv_width = self.kv_heads * 256
+                projected_kv = (
+                    projected_qkv if self._kv_only_proj
+                    else projected_qkv[:, self.q_heads * 512 :]
+                )
+                key = k_head_norm_mrope(
+                    projected_kv,
+                    self.module.k_norm.weight,
+                    metadata.rope_positions,
+                    self.rotary.cos,
+                    self.rotary.sin,
+                    kv_heads=self.kv_heads,
+                    eps=self.module.k_norm.eps,
+                    zero_centered=self._qk_norm_zero_centered,
+                )
+                value = projected_kv[:, kv_width:].view(self.tokens, self.kv_heads, 256)
+                # Transient query placeholder satisfies b12x cache_only's non-aliasing ABI check;
+                # cache_only execution skips query preparation, selection, and attention.
+                query = torch.empty((self.tokens, self.q_heads, 256), dtype=source.dtype, device=source.device)
+            else:
+                query, _, key, value = self._prepare_qkv_runtime(projected_qkv, metadata)
+            paged_kv_write.run(self.writer, key=key, value=value, k_cache=self.state.main_k_cache,
+                v_cache=self.state.main_v_cache, slot_mapping=metadata.slot_mapping,
+                k_scale=self.constants["k_descale"], v_scale=self.constants["v_descale"])
+            if self._index_k_only_proj:
+                index_query = torch.empty((self.tokens, 4, 128), dtype=source.dtype, device=source.device)
+                raw_index_key = projected_index
+            else:
+                index_query = projected_index[:, :512].view(self.tokens, 4, 128)
+                raw_index_key = projected_index[:, 512:]
+            attended = torch.empty((self.tokens, self.q_heads, 256), dtype=source.dtype, device=source.device)
+            selected = torch.empty((self.tokens, 2051), dtype=torch.int32, device=source.device)
+            bindings = {**self.constants, "main_block_table": metadata.main_block_table,
+                "compressed_block_table": metadata.compressed_block_table,
+                "raw_state_slot_ids": metadata.raw_state_slot_ids, "output": attended,
+                "selected_positions": selected}
+            dynamic = {"query": query, "index_query": index_query,
+                "raw_index_key": raw_index_key, **{name: getattr(metadata, name) for name in
+                    ("request_ids", "query_positions", "rope_positions", "sequence_lengths", "query_start_loc",
+                     "num_accepted_tokens", "is_prefilling")}}
+            workspace = torch.empty(self.workspace_bytes, dtype=torch.uint8, device=source.device)
+            self.functional_qsa(source, bindings, dynamic, workspace)
+            return None
+        if self.sharded is not None and self.sharded.mode == "row":
+            return self.post_gather_runtime(
+                self.pre_gather_runtime(source, metadata, input_encoded_bases=input_encoded_bases)
+            )
         pending_sharded = None
         if self.sharded is not None and self.sharded.overlap:
-            if self.parallel_projections is not None:
+            if self.parallel_projections is not None and input_encoded_bases is None:
                 projected_qkv, pending_sharded = self.sharded.start_group_selection(
                     source, None, metadata, self.constants, self.workspace_bytes,
                     parallel_projections=self.parallel_projections,
                 )
             else:
-                projected_index = self.projections["indexer.index_qk_proj"](source)
+                projected_index = self._call_input_proj("indexer.index_qk_proj", source, input_encoded_bases)
                 _, pending_sharded = self.sharded.start_group_selection(
                     source, projected_index, metadata, self.constants, self.workspace_bytes,
                 )
-                projected_qkv = self.projections["qkv_proj"](source)
+                projected_qkv = self._call_input_proj("qkv_proj", source, input_encoded_bases)
             projection_workspaces = None
-        elif self.concurrent is None:
-            projected_index = self.projections["indexer.index_qk_proj"](source)
-            projected_qkv = self.projections["qkv_proj"](source)
+        elif self.concurrent is None or input_encoded_bases is not None:
+            projected_index = self._call_input_proj("indexer.index_qk_proj", source, input_encoded_bases)
+            projected_qkv = self._call_input_proj("qkv_proj", source, input_encoded_bases)
             projection_workspaces = None
         else:
             (projected_qkv, projected_index), projection_workspaces = self.concurrent.project_runtime(source)
@@ -546,13 +755,11 @@ class PreparedAttention:
                      "num_accepted_tokens", "is_prefilling")}}
             if self.sharded is not None:
                 self.sharded(source, bindings, dynamic, self.workspace_bytes)
-            elif self.concurrent is None:
+            elif self.concurrent is None or projection_workspaces is None:
                 workspace = torch.empty(self.workspace_bytes, dtype=torch.uint8, device=source.device)
                 self.functional_qsa(source, bindings, dynamic, workspace)
             else:
                 self.concurrent.attend_runtime(source, bindings, dynamic, projection_workspaces)
-        if self.cache_only:
-            return None
         if self.sparse is not None:
             attended = self.sparse(self.state.main_k_cache, self.state.main_v_cache, query=query,
                 selected=selected, block_table=metadata.main_block_table,

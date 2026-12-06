@@ -19,6 +19,7 @@ from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_ow
 from ignition.preparation.tuning import declare, register_finalizer
 
 from .attention import PreparedAttention, QSAScratch
+from .geometry import QWEN38_GEOMETRY, QwenGeometry
 from .hyperconnection import HyperconnectionScratch, PreparedHyperconnection
 from .moe import PreparedQwenMoe, QwenMoeScratch
 from .mtp_weights import MTPWeights
@@ -41,26 +42,33 @@ class MTPScratch:
 
     @classmethod
     def allocate(cls, tokens: int, output_rows: int, device, *, world_size=1,
-                 hyperconnection_lowrank=320):
+                 hyperconnection_lowrank=None, geometry: QwenGeometry = QWEN38_GEOMETRY):
         if (type(tokens) is not int or type(output_rows) is not int
                 or not 0 < output_rows <= tokens):
             raise ValueError("MTP requires positive output rows no greater than token capacity")
+
+        g = geometry
+        hidden, residual, vocab = g.hidden_size, g.residual_width, g.vocab_size
+        lowrank = g.hc_lowrank if hyperconnection_lowrank is None else hyperconnection_lowrank
 
         def zeros(rows, width):
             return torch.zeros((rows, width), dtype=torch.bfloat16, device=device)
 
         ids = torch.zeros(tokens, dtype=torch.int64, device=device)
-        embedding, residual, hidden = zeros(tokens, 2560), zeros(tokens, 10240), zeros(tokens, 2560)
-        selected, logits = zeros(output_rows, 2560), zeros(output_rows, 248320)
-        local_logits = zeros(output_rows, 248320 // world_size) if world_size > 1 else None
-        block_input, block_output = zeros(tokens, 2560), zeros(tokens, 2560)
-        projected = zeros(tokens, (hyperconnection_lowrank + 4 + 15) // 16 * 16)
-        qsa = QSAScratch.allocate(tokens, device, world_size=world_size, output=block_output)
-        moe = QwenMoeScratch.allocate(tokens, device, intermediate=640 // world_size,
-                                    output=block_output)
+        embedding, residual_buf, hidden_buf = zeros(tokens, hidden), zeros(tokens, residual), zeros(tokens, hidden)
+        selected, logits = zeros(output_rows, hidden), zeros(output_rows, vocab)
+        local_logits = zeros(output_rows, vocab // world_size) if world_size > 1 else None
+        block_input, block_output = zeros(tokens, hidden), zeros(tokens, hidden)
+        projected = zeros(tokens, (lowrank + 4 + 15) // 16 * 16)
+        qsa = QSAScratch.allocate(tokens, device, world_size=world_size, output=block_output,
+                                  q_heads=g.num_attention_heads, kv_heads=g.num_key_value_heads, hidden_size=hidden)
+        moe = QwenMoeScratch.allocate(tokens, device, intermediate=g.moe_intermediate_size // world_size,
+                                      hidden_size=hidden, num_experts=g.num_experts, top_k=g.num_experts_per_tok,
+                                      output=block_output)
         hc = HyperconnectionScratch.allocate(tokens, device,
-                                            projected=projected, block_input=block_input, lowrank=hyperconnection_lowrank)
-        return cls(ids, embedding, residual, hidden, selected, logits, hc, qsa, moe, local_logits)
+                                             projected=projected, block_input=block_input,
+                                             lowrank=lowrank, hidden_size=hidden, full_lowrank=g.hc_lowrank)
+        return cls(ids, embedding, residual_buf, hidden_buf, selected, logits, hc, qsa, moe, local_logits)
 
     def rows(self, tokens: int, output_rows: int):
         if (type(tokens) is not int or type(output_rows) is not int
@@ -89,17 +97,19 @@ class PreparedMTPFeedback:
 
     def __init__(self, module, token_embedding, target_hidden, output, workspace, *, session, name):
         self.eps = module.config.rms_norm_eps
+        self.hidden_size = getattr(module.config, "hidden_size", token_embedding.shape[-1])
         self.kwargs = {
             "token_embedding": token_embedding,
-            "multi_state": target_hidden.view(-1, 4, 2560),
+            "multi_state": target_hidden.view(-1, 4, self.hidden_size),
             "token_norm_weight": module.pre_fc_norm_embedding.weight,
             "state_norm_weight": module.pre_fc_norm_hidden.weight,
             "embedding_fc_weight": module.fc_embedding.weight,
             "hidden_fc_weight": module.fc_hidden.weight,
-            "output": output.view(-1, 4, 2560),
+            "output": output.view(-1, 4, self.hidden_size),
         }
         self.plan = mtp_feedback.plan(
-            mtp_feedback.Caps(device=target_hidden.device, max_tokens=target_hidden.shape[0]),
+            mtp_feedback.Caps(device=target_hidden.device, max_tokens=target_hidden.shape[0],
+                              hidden_size=self.hidden_size),
             invocation=mtp_feedback.invocation_from_tensors(**self.kwargs),
         )
 
@@ -140,7 +150,7 @@ class PreparedMTPFeedback:
         output = torch.empty(self.output_layout[0], dtype=self.output_layout[1], device=token_embedding.device)
         shape, stride, dtype = self.scratch_layout
         scratch = torch.empty_strided(shape, stride, dtype=dtype, device=token_embedding.device)
-        run_mtp_feedback(token_embedding, target_hidden.view(-1, 4, 2560), *self.constants,
+        run_mtp_feedback(token_embedding, target_hidden.view(-1, 4, self.hidden_size), *self.constants,
                          scratch, output, eps=self.eps, plan=self.plan)
         return output.flatten(1)
 
@@ -160,11 +170,12 @@ class PreparedMTP:
     def __init__(self, weights: MTPWeights, scratch: MTPScratch, token_ids, target_hidden,
                  qsa_state, metadata, rotary, workspace: ScratchArena, *, output_indices,
                  session, name: str, draft_tokens: int = 7, max_cache_pages=None, cache_only: bool = False,
-                 runtime=None, vocabulary_runtime=None, coordinator=None):
+                 allow_triton_gate: bool = False, runtime=None, vocabulary_runtime=None, coordinator=None):
         tokens, device = scratch.residual.shape[0], scratch.residual.device
-        if (target_hidden.shape != (tokens, 10240) or target_hidden.dtype != torch.bfloat16
+        residual_width = scratch.residual.shape[1]
+        if (target_hidden.shape != (tokens, residual_width) or target_hidden.dtype != torch.bfloat16
                 or target_hidden.device != device or not target_hidden.is_contiguous()):
-            raise ValueError("MTP feedback requires contiguous BF16 [tokens,10240] residuals")
+            raise ValueError(f"MTP feedback requires contiguous BF16 [tokens,{residual_width}] residuals")
         if (token_ids.shape != (tokens,) or token_ids.dtype != torch.int64
                 or token_ids.device != device or not token_ids.is_contiguous()):
             raise ValueError("MTP token IDs require contiguous int64 [tokens] on the model device")
@@ -189,7 +200,7 @@ class PreparedMTP:
         source = scratch.hyperconnection.block_input
         self.attn_hc = PreparedHyperconnection(layer.attn_hyper_connection, scratch.hyperconnection,
             priming_state=scratch.residual, session=session, name=f"{name}.attn_hc",
-            runtime=runtime, coordinator=coordinator)
+            runtime=runtime, coordinator=coordinator, allow_triton_gate=allow_triton_gate)
         self.attention = PreparedAttention(layer.self_attn, weights.attention, source, scratch.qsa,
             qsa_state, metadata, rotary, session=session, name=f"{name}.qsa", draft_tokens=draft_tokens,
             workspace=workspace, projection_workspace=workspace, max_cache_pages=max_cache_pages,
@@ -206,7 +217,8 @@ class PreparedMTP:
             priming_state=scratch.residual, session=session, name=f"{name}.final_mixer",
             runtime=runtime, coordinator=coordinator)
         self.attn_hc.prepare_combine_norm(self.mlp_hc, priming_state=scratch.residual,
-            session=session, name=f"{name}.attn_combine_norm")
+            session=session, name=f"{name}.attn_combine_norm",
+            allow_combine_mix=scratch.residual.shape[0] <= 32)
         self.reductions = ()
         if runtime is not None:
             from hyperflare_recipes.components.collectives import PreparedAllReduce
@@ -268,8 +280,11 @@ class PreparedMTP:
             return None
         if self.reductions:
             block = self.reductions[0](block)
-        residual, normalized = self.attn_hc.combine_norm_runtime(residual, block, injection)
-        mixed, injection = self.mlp_hc.mix_runtime(residual, normalized)
+        if getattr(self.attn_hc, "has_combine_mix", False):
+            residual, mixed, injection = self.attn_hc.combine_mix_runtime(residual, block, injection)
+        else:
+            residual, normalized = self.attn_hc.combine_norm_runtime(residual, block, injection)
+            mixed, injection = self.mlp_hc.mix_runtime(residual, normalized)
         if (self.reductions and getattr(self.reductions[1], "fused_addend", False)
                 and not getattr(self.moe.experts, "reduces_into_shared", False)):
             routed, shared = self.moe(mixed, combine_output=False)

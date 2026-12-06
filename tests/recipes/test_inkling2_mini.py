@@ -3,6 +3,7 @@
 
 """Mini checkpoint geometry, independent loop histories, and expert replay."""
 
+from dataclasses import fields
 import json
 import os
 from pathlib import Path
@@ -84,7 +85,39 @@ def test_public_precision_summary_loads_layer_map(mini_config_dir, tmp_path):
     assert ModelConfig.load(target).quantization == json.loads(precision)
 
 
-@pytest.mark.parametrize("field,value", [("num_passes", 0), ("core_start", 7), ("core_end", 30), ("is_varloop", True)])
+def test_varloop_release_configuration(mini_config_dir):
+    # Adapt the reduced local Mini fixture to match the public varloop checkpoint's schema differences
+    # (no top-level dtype, explicit sub-config model_type/text_hidden_size, and loop_config.is_varloop=True).
+    raw = json.loads((mini_config_dir / "config.json").read_text())
+    precision = json.loads((mini_config_dir / "hf_quant_config.json").read_text())
+    raw.pop("dtype", None)
+    raw.update(architectures=["Inkling2LoopForConditionalGeneration"], quantization_config=precision)
+    raw["text_config"]["model_type"] = "inkling2_loop_text"
+    raw["text_config"]["loop_config"]["is_varloop"] = True
+    raw["vision_config"].update(model_type="inkling2_vision", text_hidden_size=2304)
+    for flag in ("pre_norm_pre_affine", "final_norm_pre_affine"):
+        raw["text_config"].pop(flag, None)
+    model = ModelConfig.from_dict(raw)
+    assert model.text.hidden == 2304 and len(model.text.visits) == 48
+    assert model.quantization == precision
+
+
+def test_mini_preparation_identity(mini_config_dir):
+    from hyperflare_recipes.recipes.inkling2.config import LoopConfig, MiniTextConfig
+
+    mini = ModelConfig.load(mini_config_dir)
+    assert type(mini.text) is MiniTextConfig
+    assert type(mini.text.loop) is LoopConfig
+    assert tuple(f.name for f in fields(LoopConfig)) == ("core_start", "core_end", "num_passes", "gate_rank")
+    raw = json.loads((mini_config_dir / "config.json").read_text())
+    raw["quantization_config"] = json.loads((mini_config_dir / "hf_quant_config.json").read_text())
+    raw["text_config"]["loop_config"]["is_varloop"] = True
+    varloop = ModelConfig.from_dict(raw)
+    assert varloop.text == mini.text
+    assert varloop.text.loop == mini.text.loop
+
+
+@pytest.mark.parametrize("field,value", [("num_passes", 0), ("core_start", 7), ("core_end", 30), ("is_varloop", "true")])
 def test_invalid_loop_geometry(mini_config_dir, field, value):
     raw = json.loads((mini_config_dir / "config.json").read_text())
     raw["quantization_config"] = json.loads((mini_config_dir / "hf_quant_config.json").read_text())
@@ -262,3 +295,136 @@ def test_loop_histories_snapshot_branch_restore(snapshot, endpoint, drafting):
             assert torch.equal(cache[2], tails[name])
         assert not cache[3:].count_nonzero()
     graph.reset()
+
+
+def test_prepared_residual_mix_tracks_triton_prepared_boolean(monkeypatch):
+    """PreparedResidualMix checks boolean triton_prepared rather than CompiledKernel attributes."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.inkling2 import residual
+
+    calls = []
+
+    def fake_launch(kernel, compiled, arguments, grid, **options):
+        calls.append((kernel, compiled))
+
+    monkeypatch.setattr(residual, "launch_triton", fake_launch)
+
+    mix = residual.PreparedResidualMix.__new__(residual.PreparedResidualMix)
+    mix.tokens = 2
+    mix.hidden = 4
+    mix.streams = 1
+    mix.sources = 1
+    mix.addend = False
+    mix.split_streams = False
+    mix.eps = 1e-6
+    mix.use_sm103_cuda = False
+    mix._sm103_ext = None
+    mix.options = {}
+    mix.queries = torch.zeros((1, 4), dtype=torch.bfloat16)
+    mix.norms = (torch.ones(4, dtype=torch.bfloat16),)
+    mix.triton_prepared = True
+    # Even if compiled handles are replaced with None or _Unavailable, triton_prepared
+    # prevents re-entering _prepare_triton_kernels and avoids Dynamo type guards on CompiledKernel.
+    mix.compiled = None
+    mix.fused_compiled = None
+    mix._prepare_triton_kernels = lambda *_a, **_k: (_ for _ in ()).throw(
+        AssertionError("_prepare_triton_kernels must not run when triton_prepared is True")
+    )
+
+    src = (torch.zeros((2, 4), dtype=torch.bfloat16),)
+    out_mix = mix.mix(src)
+    out_fused = mix(src)
+    assert len(out_mix) == 1 and out_mix[0].dtype == torch.float32
+    assert len(out_fused) == 1 and out_fused[0].dtype == torch.bfloat16
+    assert len(calls) == 2
+
+    # When triton_prepared is False, lazy preparation runs and sets triton_prepared = True.
+    prepared = []
+
+    def fake_prepare(kernel, args, grid, **opts):
+        token = SimpleNamespace(compiled=f"compiled:{kernel.__name__}")
+        prepared.append(token)
+        return token
+
+    monkeypatch.setattr(residual, "prepare_triton", fake_prepare)
+    mix2 = residual.PreparedResidualMix.__new__(residual.PreparedResidualMix)
+    mix2.tokens = 2
+    mix2.hidden = 4
+    mix2.streams = 1
+    mix2.sources = 1
+    mix2.addend = False
+    mix2.split_streams = False
+    mix2.eps = 1e-6
+    mix2.use_sm103_cuda = False
+    mix2._sm103_ext = None
+    mix2.options = {}
+    mix2._examples = {}
+    mix2.queries = torch.zeros((1, 4), dtype=torch.bfloat16)
+    mix2.norms = (torch.ones(4, dtype=torch.bfloat16),)
+    mix2.compiled = None
+    mix2.fused_compiled = None
+    mix2.triton_prepared = False
+    mix2.mix(src)
+    assert mix2.triton_prepared is True
+    assert len(prepared) == 2
+
+
+def test_mini_loop_decoder_non_sampling_prefill_captures_dflash2_taps():
+    from types import SimpleNamespace
+    from hyperflare_recipes.components.dflash2 import PreparedContextCapture
+    from hyperflare_recipes.recipes.inkling2.mini_decoder import PreparedLoopDecoder
+
+    tokens, hidden = 6, 4
+    metadata = SimpleNamespace(
+        token_ids=torch.tensor([0, 1, 2, 3, 0, 1], dtype=torch.int64),
+        positions=torch.tensor([0, 1, 2, 3, 4, 5], dtype=torch.int64),
+        starts=torch.tensor([0], dtype=torch.int32),
+        lengths=torch.tensor([tokens], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+        sample_indices=torch.tensor([tokens - 1], dtype=torch.int64),
+    )
+    target_layers = (1, 3, 4)
+    decoder = object.__new__(PreparedLoopDecoder)
+    decoder.mode = "prefill"
+    decoder.sample = False
+    decoder.need_output = True
+    decoder.vision_state = None
+    decoder.vocabulary_parallel = False
+    decoder.reduction_dtype = torch.bfloat16
+    decoder.reduce = lambda x: x
+    decoder.embedding_norm = lambda x: x
+    decoder.first_token = torch.tensor([0], dtype=torch.int64)
+    decoder.visits = ((0, 0), (1, 0), (2, 0), (3, 0))
+    decoder.context_capture = PreparedContextCapture(
+        metadata, hidden * len(target_layers), window=4, compact_prefill=True,
+    ).functional()
+    decoder.logits = None
+    decoder.gather = None
+
+    def make_layer(step):
+        def layer(state, _m, _cross_pass=None):
+            return SimpleNamespace(blocks=state.blocks, partial=state.partial + step), None
+        return layer
+
+    decoder.layers = [make_layer(i + 1) for i in range(4)]
+    decoder.output_mix = lambda sources: (sources[-1] * 2.0,)
+    decoder.weights = SimpleNamespace(
+        embedding=torch.arange(4 * hidden, dtype=torch.bfloat16).view(4, hidden),
+        draft=object(),
+        config=SimpleNamespace(
+            text=SimpleNamespace(hidden=hidden, loop=None, valid_vocabulary=4),
+            draft=SimpleNamespace(target_layers=target_layers),
+        ),
+    )
+
+    sampled_hidden, logits, auxiliary, records = decoder(metadata)
+    assert sampled_hidden is None
+    assert logits is None
+    assert records == ()
+    assert auxiliary.shape == (4, hidden * len(target_layers))
+    # Compact prefill keeps the last 4 live rows (indices 2..5).
+    base = decoder.weights.embedding[metadata.token_ids[2:]]
+    # Before visit 1: +1; before visit 3: +1+2+3=+6; after visit 3 & output_mix (*2): (base+10)*2.
+    assert torch.equal(auxiliary[:, 0:hidden], base + 1)
+    assert torch.equal(auxiliary[:, hidden:2 * hidden], base + 6)
+    assert torch.equal(auxiliary[:, 2 * hidden:3 * hidden], (base + 10) * 2.0)

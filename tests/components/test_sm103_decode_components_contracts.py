@@ -30,6 +30,23 @@ def _resolve_compile_target(target: str):
     return fn
 
 
+def test_proxy_trace_skips_preloaded_sm103_seams(monkeypatch):
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from hyperflare_recipes.components import sm103_inkling2_seams_kernel as seams
+
+    loaded = object()
+    monkeypatch.setattr(seams, "_LOADED_MODULE", loaded)
+    assert seams.loaded_if_ready() is loaded
+
+    def forward(value):
+        assert seams.loaded_if_ready() is None
+        return value + 1
+
+    traced = make_fx(forward)(torch.tensor(0))
+    assert traced(torch.tensor(2)).item() == 3
+
+
 def test_mega_attention_workspace_and_kernel_argument_validation():
     for bad_cap in (0, -1, 77, True, 8.0):
         with pytest.raises(ValueError, match="capacity from 1 through 76"):

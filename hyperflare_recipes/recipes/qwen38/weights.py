@@ -10,23 +10,32 @@ from dataclasses import dataclass
 from math import isfinite
 from typing import TYPE_CHECKING
 
+from ignition.preparation.checkpoint import CheckpointError
+
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.weights import DirectWeightLoader
 from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest
 from .checkpoint_schema import TEXT_PREFIX
+from .geometry import QWEN38_GEOMETRY, QwenGeometry
 
 if TYPE_CHECKING:
     import torch
+
     from b12x.gemm.blockscaled import Weight
     from b12x.moe.fused_moe import PreparedExperts
 
 
-def _expert_ids(layer: int, expert_ids: Sequence[int] | None) -> tuple[int, ...]:
-    if type(layer) is not int or not 0 <= layer < 48:
-        raise ValueError("decoder layer must be an integer in [0, 48)")
-    ids = tuple(range(512)) if expert_ids is None else tuple(expert_ids)
-    if not ids or any(type(i) is not int or not 0 <= i < 512 for i in ids):
-        raise ValueError("expert IDs must be a nonempty sequence of integers in [0, 512)")
+def _expert_ids(
+    layer: int,
+    expert_ids: Sequence[int] | None,
+    *,
+    geometry: QwenGeometry = QWEN38_GEOMETRY,
+) -> tuple[int, ...]:
+    if type(layer) is not int or not 0 <= layer < geometry.num_hidden_layers:
+        raise ValueError(f"decoder layer must be an integer in [0, {geometry.num_hidden_layers})")
+    ids = tuple(range(geometry.num_experts)) if expert_ids is None else tuple(expert_ids)
+    if not ids or any(type(i) is not int or not 0 <= i < geometry.num_experts for i in ids):
+        raise ValueError(f"expert IDs must be a nonempty sequence of integers in [0, {geometry.num_experts})")
     if len(set(ids)) != len(ids):
         raise ValueError("expert IDs must be unique")
     return ids
@@ -46,7 +55,8 @@ class ExpertMemoryPlan:
 def expert_memory_plan(
     manifest: CheckpointManifest, layer: int, expert_ids: Sequence[int] | None = None
 ) -> ExpertMemoryPlan:
-    ids = _expert_ids(layer, expert_ids)
+    geometry = manifest.geometry
+    ids = _expert_ids(layer, expert_ids, geometry=geometry)
     sizes = {"packed": 0, "csf": 0, "scalar": 0}
     for expert in ids:
         for projection in ("gate_proj", "up_proj", "down_proj"):
@@ -61,23 +71,33 @@ def expert_memory_plan(
                 tensor = manifest.tensors.get(f"{prefix}.{suffix}")
                 if tensor is not None:
                     sizes[kind] += tensor.nbytes
-    return ExpertMemoryPlan(ids, sizes["packed"], sizes["csf"], sizes["scalar"], len(ids) * 307200)
+    return ExpertMemoryPlan(
+        ids, sizes["packed"], sizes["csf"], sizes["scalar"],
+        len(ids) * geometry.expert_scale_scratch_bytes_per_expert(),
+    )
 
 
 def allocate_expert_scale_scratch(
-    device: torch.device | str, expert_count: int = 512, *, shard: TensorParallelShard = TensorParallelShard(0, 1)
+    device: torch.device | str,
+    expert_count: int | None = None,
+    *,
+    shard: TensorParallelShard = TensorParallelShard(0, 1),
+    geometry: QwenGeometry = QWEN38_GEOMETRY,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Allocate scale expansion storage shared by serial decoder layer calls."""
     import torch
 
-    if type(expert_count) is not int or not 1 <= expert_count <= 512:
-        raise ValueError("expert_count must be an integer in [1, 512]")
+    if expert_count is None:
+        expert_count = geometry.num_experts
+    if type(expert_count) is not int or not 1 <= expert_count <= geometry.num_experts:
+        raise ValueError(f"expert_count must be an integer in [1, {geometry.num_experts}]")
     device = torch.device(device)
     if device.type != "cuda":
         raise ValueError("expert scale scratch requires a CUDA device")
+    (w13_rows, w13_cols), (w2_rows, w2_cols) = geometry.expert_scale_scratch_shapes(shard.world_size)
     return (
-        torch.empty((expert_count, ((1280 // shard.world_size + 127) // 128) * 128, 160), dtype=torch.float8_e4m3fn, device=device),
-        torch.empty((expert_count, 2560, ((40 // shard.world_size + 3) // 4) * 4), dtype=torch.float8_e4m3fn, device=device),
+        torch.empty((expert_count, w13_rows, w13_cols), dtype=torch.float8_e4m3fn, device=device),
+        torch.empty((expert_count, w2_rows, w2_cols), dtype=torch.float8_e4m3fn, device=device),
     )
 
 
@@ -127,10 +147,15 @@ class QwenWeightLoader(DirectWeightLoader):
     layer of GPU staging for partitioning and native-layout preparation.
     """
 
-    def __init__(self, *args, shard=TensorParallelShard(0, 1), force_moe_decode_a16=False, **kwargs):
+    def __init__(self, *args, shard=TensorParallelShard(0, 1), force_moe_decode_a16=False,
+                 expert_scale_compression=None, **kwargs):
         super().__init__(*args, **kwargs)
+        if expert_scale_compression not in (None, "csf"):
+            raise ValueError("Qwen expert scale compression must be None or 'csf'")
         self.shard = shard
         self.force_moe_decode_a16 = force_moe_decode_a16
+        self.expert_scale_compression = expert_scale_compression
+        self.geometry = getattr(self.manifest, "geometry", QWEN38_GEOMETRY)
 
     def _selected_names(self):
         return {
@@ -139,28 +164,75 @@ class QwenWeightLoader(DirectWeightLoader):
             and (self.prefixes is None or name.startswith(self.prefixes))
         }
 
-    def load_gdn_projections(self, prefix: str) -> dict[str, Weight]:
-        qkv = self.shard.fused_partitions((2048, 2048, 6144))
-        value = self.shard.partition(6144)
-        heads = self.shard.partition(48)
-        return {
-            "in_proj_qkvz": self.load_linear_group(
-                (f"{prefix}.in_proj_qkv",) * 3 + (f"{prefix}.in_proj_z",),
-                row_ranges=(*qkv, value)),
-            "in_proj_ba": self.load_linear_group(
-                (f"{prefix}.in_proj_b", f"{prefix}.in_proj_a"), row_ranges=(heads, heads)),
+    def load_gdn_projections(
+        self, prefix: str, *, include_replicated_ba: bool = True, pack_ba: bool = False,
+    ) -> dict[str, Weight]:
+        g = self.geometry
+        qkv = self.shard.fused_partitions((g.gdn_k_dim, g.gdn_k_dim, g.gdn_v_dim))
+        value = self.shard.partition(g.gdn_v_dim)
+        heads = self.shard.partition(g.linear_num_value_heads)
+        qkvz_parts = (f"{prefix}.in_proj_qkv",) * 3 + (f"{prefix}.in_proj_z",)
+        ba_parts = (f"{prefix}.in_proj_b", f"{prefix}.in_proj_a")
+        if (
+            pack_ba
+            and (2 * (heads[1] - heads[0])) % 32 == 0
+            and all(self.linear_format(part) == "mxfp8" for part in (*qkvz_parts, *ba_parts))
+        ):
+            return {
+                "in_proj_qkvzba": self.load_linear_group(
+                    (*qkvz_parts, *ba_parts), row_ranges=(*qkv, value, heads, heads)),
+                "out_proj": self.load_linear(f"{prefix}.out_proj", columns=value),
+            }
+        result = {
+            "in_proj_qkvz": self.load_linear_group(qkvz_parts, row_ranges=(*qkv, value)),
+            "in_proj_ba": self.load_linear_group(ba_parts, row_ranges=(heads, heads)),
             "out_proj": self.load_linear(f"{prefix}.out_proj", columns=value),
         }
+        ba_formats = {
+            self.linear_format(f"{prefix}.in_proj_b"),
+            self.linear_format(f"{prefix}.in_proj_a"),
+        }
+        if include_replicated_ba and self.shard.world_size > 1 and ba_formats == {"bfloat16"}:
+            import torch
+
+            if self.device.type == "cuda" and torch.cuda.get_device_capability(self.device) == (12, 0):
+                ba_names, ba_ranges = [], []
+                for rank_idx in range(self.shard.world_size):
+                    rank_heads = TensorParallelShard(rank_idx, self.shard.world_size).partition(
+                        g.linear_num_value_heads
+                    )
+                    ba_names.extend((f"{prefix}.in_proj_b", f"{prefix}.in_proj_a"))
+                    ba_ranges.extend((rank_heads, rank_heads))
+                result["in_proj_ba_replicated"] = self.load_linear_group(
+                    tuple(ba_names), row_ranges=tuple(ba_ranges)
+                )
+        return result
 
     def load_qsa_projections(self, prefix: str) -> dict[str, Weight]:
-        kv = tuple(head * 256 for head in self.shard.replicated_partition(2))
-        return {
+        g = self.geometry
+        kv = tuple(head * g.head_dim for head in self.shard.replicated_partition(g.num_key_value_heads))
+        out = {
             "qkv_proj": self.load_linear_group(
                 tuple(f"{prefix}.{name}" for name in ("q_proj", "k_proj", "v_proj")),
-                row_ranges=(self.shard.partition(12288), kv, kv)),
-            "o_proj": self.load_linear(f"{prefix}.o_proj", columns=self.shard.partition(6144)),
+                row_ranges=(self.shard.partition(g.qsa_q_proj_width), kv, kv)),
+            "o_proj": self.load_linear(f"{prefix}.o_proj", columns=self.shard.partition(g.qsa_o_proj_width)),
             "indexer.index_qk_proj": self.load_linear(f"{prefix}.indexer.index_qk_proj"),
         }
+        k_scale_name = f"{prefix}.k_proj.k_scale"
+        v_scale_name = f"{prefix}.v_proj.v_scale"
+        has_k, has_v = k_scale_name in self._sources, v_scale_name in self._sources
+        if has_k != has_v:
+            raise CheckpointError(f"{prefix}: k_proj.k_scale and v_proj.v_scale must be paired")
+        if has_k:
+            import torch
+            from ignition.preparation.persistent import persistent_copy
+
+            for key, name in (("k_scale", k_scale_name), ("v_scale", v_scale_name)):
+                scale = self.load_tensor(name, temporary=True).reshape(1).to(torch.float32)
+                if not bool(torch.isfinite(scale).all() and (scale > 0).all()):
+                    raise CheckpointError(f"{name}: KV cache scale must be finite and positive")
+                out[key] = persistent_copy(scale)
+        return out
 
     def load_experts(
         self, layer: int, *, expert_ids: Sequence[int] | None = None,
@@ -168,33 +240,43 @@ class QwenWeightLoader(DirectWeightLoader):
     ) -> PreparedExperts:
         """Prepare routed experts; subset IDs define local ordering in tests.
 
-        Complete model layers require all 512 experts. Reusing ``scale_scratch``
+        Complete model layers require all experts. Reusing ``scale_scratch``
         across layers requires serialized execution on one CUDA stream.
         """
         self._require_open()
         from ignition.preparation.quantization import expert_format
 
-        ids = _expert_ids(layer, expert_ids)
+        g = self.geometry
+        ids = _expert_ids(layer, expert_ids, geometry=g)
         prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
         fmt, mode = expert_format(self.quantization, prefix)
         activation_options = {}
         if self.force_moe_decode_a16:
             if fmt not in ("nvfp4", "nvfp4_csf"):
                 raise ValueError("force_moe_decode_a16 requires calibrated NVFP4 routed experts")
-            if (640 // self.shard.world_size) % 64:
+            if (g.moe_intermediate_size // self.shard.world_size) % 64:
                 raise ValueError("force_moe_decode_a16 requires rank-local expert intermediate width divisible by 64")
             mode = "a16"
             activation_options["a4_prefill"] = True
+        if self.expert_scale_compression is not None:
+            if fmt not in ("nvfp4", "nvfp4_csf"):
+                raise ValueError("Qwen expert scale compression requires NVFP4 routed experts")
+            if scale_scratch is None:
+                raise ValueError("Qwen expert scale compression requires scale_scratch")
         if fmt != "nvfp4_csf":
             return self.load_fp4_experts(
-                tuple(f"{prefix}.{expert}" for expert in ids), hidden_size=2560, intermediate_size=640,
-                format=fmt, activation_mode=mode, intermediate_range=self.shard.partition(640, alignment=32 if fmt == "mxfp4" else 16),
+                tuple(f"{prefix}.{expert}" for expert in ids),
+                hidden_size=g.hidden_size, intermediate_size=g.moe_intermediate_size,
+                format=fmt, activation_mode=mode,
+                intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=32 if fmt == "mxfp4" else 16),
                 scale_vectors=_expert_scale_vectors(self._sources, layer, ids) if mode == "a4" or self.force_moe_decode_a16 else None,
+                scale_compression=self.expert_scale_compression,
+                scale_scratch=scale_scratch if self.expert_scale_compression is not None else None,
                 **activation_options)
         return self.load_nvfp4_experts(
             tuple(f"{TEXT_PREFIX}.layers.{layer}.mlp.experts.{expert}" for expert in ids),
-            hidden_size=2560, intermediate_size=640,
-            intermediate_range=self.shard.partition(640, alignment=16),
+            hidden_size=g.hidden_size, intermediate_size=g.moe_intermediate_size,
+            intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=16),
             scale_vectors=_expert_scale_vectors(self._sources, layer, ids),
             scale_scratch=scale_scratch, activation_mode=mode, **activation_options,
         )

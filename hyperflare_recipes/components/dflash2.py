@@ -11,6 +11,7 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, rotate_half
 
 from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
 from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedAllReduce, PreparedChunkedAllGather
+from hyperflare_recipes.components.dflash2_geometry import conv_channels, conv_geometry
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
 from hyperflare_recipes.components.grouped_convolution import PreparedGroupedConvolution
 from hyperflare_recipes.components.linear import prepare_projection
@@ -92,6 +93,13 @@ class PreparedContextCapture:
         output, indices, live = state
         values = hidden if indices is None else torch.where(live[:, None], hidden[indices], 0)
         output[:, column:column + hidden.shape[-1]].copy_(values)
+        return state
+
+    def write_selected(self, state, values, column):
+        output, _, live = state
+        if live is not None:
+            values = torch.where(live[:, None], values, 0)
+        output[:, column:column + values.shape[-1]].copy_(values)
         return state
 
 
@@ -220,6 +228,7 @@ class DraftScratch:
 def _draft_templates(config, shard, scratch, device, *, examples=None):
     attention, text = config.attention, config.text
     tokens, hidden, block = scratch.tokens, scratch.hidden_size, scratch.block_size
+    coefficients_width = conv_channels(config)
     heads, kv_heads = attention.local(shard)
     rows = tokens // block
     pages = rows * ((attention.window + block + PAGE_TOKENS - 1) // PAGE_TOKENS)
@@ -250,7 +259,7 @@ def _draft_templates(config, shard, scratch, device, *, examples=None):
         local_logits=empty("local_logits", (tokens, scratch.local_vocabulary_size)),
         gathered_logits=empty("gathered_logits", (tokens, scratch.local_vocabulary_size * shard.world_size)),
         convolution={
-            "coefficients": empty("convolution.coefficients", (tokens, 2 * 2 * hidden // 16)),
+            "coefficients": empty("convolution.coefficients", (tokens, coefficients_width)),
             "before": empty("convolution.before", (tokens, hidden)),
             "after": empty("convolution.after", (tokens, hidden)),
         },
@@ -258,7 +267,7 @@ def _draft_templates(config, shard, scratch, device, *, examples=None):
 
 
 class DraftAttention:
-    """Noncausal GQA over accepted context followed by a parallel proposal block."""
+    """GQA over accepted context followed by a parallel proposal block (causality driven by config.is_causal)."""
 
     def __init__(self, index, weights, source, config, shard, scratch, metadata, pool, *,
                  runtime, coordinator, session, name, workspace):
@@ -282,7 +291,7 @@ class DraftAttention:
         staged_value = scratch.window_value[:rows * count]
         self.attention = PreparedPagedAttention(scratch.query, staged_key,
             staged_value, self.pages, metadata.lengths, metadata.query_start_loc,
-            scratch.attended, mode="verify", width=self.block_size, window=a.window - 1, causal=False,
+            scratch.attended, mode="verify", width=self.block_size, window=a.window - 1, causal=bool(getattr(config, "is_causal", False)),
             session=session, workspace=workspace, name=name + ".attention",
             caller_owned_placeholders=True).functional(session=session,
                 k_cache=None, v_cache=None, cache_seqlens=None, cu_seqlens_q=None)
@@ -323,12 +332,19 @@ class DraftAttention:
 
 
 class PreparedDraft:
+    embedding_norm = None
+
     def __init__(self, weights, scratch, metadata, pool, *, runtime, vocabulary_runtime, embedding_runtime,
                  coordinator, session, name, workspace, embedding, head,
                  output_multiplier, final_logit_softcapping, examples=None,
                  convolution_runtime=None, templates=None, attention_factory=DraftAttention,
-                 shortlist_only=False, shortlist_runtime=None):
-        self.logit_shape = scratch.logit_shape
+                 shortlist_only=False, shortlist_runtime=None,
+                 selector_softcap_mode="before_correction", valid_vocabulary=None,
+                 embedding_norm_weight=None):
+        if selector_softcap_mode not in ("before_correction", "after_correction"):
+            raise ValueError(f"unsupported DFlash2 selector softcap mode: {selector_softcap_mode!r}")
+        valid_vocab = scratch.vocabulary_size if valid_vocabulary is None else valid_vocabulary
+        self.logit_shape = (scratch.tokens, valid_vocab)
         self.logit_dtype, self.local_logit_dtype = torch.float32, torch.bfloat16
         self.local_logit_shape = (scratch.tokens, scratch.local_vocabulary_size)
         c = weights.config.draft
@@ -338,11 +354,12 @@ class PreparedDraft:
             runtime=embedding_runtime, coordinator=coordinator, session=session, name=name + ".embedding",
             num_rows=metadata.live_counts[:1]).functional(session=session, dynamic_inputs=True)
         self.layers = []
+        _, conv_group = conv_geometry(c)
         for index, layer in enumerate(weights.draft.layers):
             prefix = f"{name}.layer{index}"
             attention_source, mlp_source = s.convolution["before"], s.convolution["before"]
             conv = {kind: PreparedGroupedConvolution(s.normalized, getattr(layer, kind), block_size=scratch.block_size,
-                group_size=16, session=session, name=prefix + "." + kind, buffers=s.convolution,
+                group_size=conv_group, session=session, name=prefix + "." + kind, buffers=s.convolution,
                 token_capacity=s.convolution["before"].shape[0], runtime=convolution_runtime,
                 coordinator=coordinator) for kind in ("attention_conv", "mlp_conv")}
             for operation in conv.values():
@@ -357,6 +374,8 @@ class PreparedDraft:
             self.layers.append((_norm(layer.input_norm, c.text["rms_norm_eps"]), conv["attention_conv"], attention,
                 _norm(layer.post_attention_norm, c.text["rms_norm_eps"]), conv["mlp_conv"], mlp, reduction))
         self.norm = _norm(weights.draft.norm, c.text["rms_norm_eps"])
+        self.embedding_norm = (None if embedding_norm_weight is None
+                               else _norm(embedding_norm_weight, c.text["rms_norm_eps"]))
         self.top_k = c.text["dflash_config"]["selector_top_k"]
         self.world_size = weights.shard.world_size
         self.shortlist_output = bool(shortlist_only)
@@ -386,14 +405,15 @@ class PreparedDraft:
             self.vocab_offset = None
             self.shortlist_cols = 0
             self.shortlist_gather = None
+        post_softcap = final_logit_softcapping if selector_softcap_mode == "after_correction" else None
         self.selector = PreparedCandidateSelector(s.hidden.view(-1, scratch.block_size, s.hidden.shape[-1]),
             weights.draft.selector, top_k=self.top_k, session=session,
-            name=name + ".selector").functional(session=session)
+            name=name + ".selector", post_softcap=post_softcap, valid_vocabulary=valid_vocab).functional(session=session)
         self.block_size = scratch.block_size
         self.hidden_size = scratch.hidden_size
-        self.vocabulary_size = scratch.vocabulary_size
+        self.vocabulary_size = valid_vocab
         self.multiplier = output_multiplier
-        self.softcap = final_logit_softcapping
+        self.softcap = final_logit_softcapping if selector_softcap_mode == "before_correction" else None
 
     def release_outputs(self):
         return self
@@ -443,6 +463,8 @@ class PreparedDraft:
     def forward(self, metadata):
         m = metadata
         embedding = self.embedding(token_ids=m.token_ids, num_rows=m.live_counts[:1])
+        if self.embedding_norm is not None:
+            embedding = self.embedding_norm(embedding)
         for norm, conv, attention, post_norm, mlp_conv, mlp, reduce in self.layers:
             normalized = norm(embedding)
             attention_input, attention_coefficients = conv.prepare(normalized)
@@ -537,7 +559,7 @@ class PooledDraftScratch:
 
 
 class PooledDraftAttention:
-    """Noncausal GQA over accepted context followed by a private eight-token block."""
+    """GQA over accepted context followed by a private eight-token block (causality driven by config.is_causal)."""
 
     def __init__(self, index, weights, source, config, shard, scratch, metadata, pool, *,
                  runtime, coordinator, session, name, workspace, buffers):
@@ -559,7 +581,7 @@ class PooledDraftAttention:
         self.lengths = buffers.zeros(metadata.lengths.shape, metadata.lengths.dtype)
         self.attention = PreparedPagedAttention(scratch.query, self.staged_key, self.staged_value,
             self.pages, self.lengths, metadata.query_start_loc, scratch.attended,
-            mode="verify", width=scratch.block_size, window=a.window - 1, causal=False,
+            mode="verify", width=scratch.block_size, window=a.window - 1, causal=bool(getattr(config, "is_causal", False)),
             session=session, workspace=workspace, name=name + ".attention")
         self.output = prepare_projection(scratch.attended.flatten(1), weights.output, scratch.partial,
             session=session, name=name + ".output", workspace=workspace)

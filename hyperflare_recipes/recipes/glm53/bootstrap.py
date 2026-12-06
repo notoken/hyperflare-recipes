@@ -14,13 +14,17 @@ from pathlib import Path
 import torch
 
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+from hyperflare_recipes.components.prefill_capacity import (
+    aligned_prefill_capacities,
+    row_shard_prefill_alignment,
+)
 from hyperflare_recipes.components.prompt_logprobs import (
     PreparedScoredPrefill, PromptScoring, prefill_graph_count, prefill_modes,
     prefill_variants, terminal_prefill_capacities,
 )
 
 from ignition.components.capacity import (
-    speculative_token_capacity, batch_capacities, prefill_capacities,
+    speculative_token_capacity, batch_capacities,
     request_capacity, serving_modes,
 )
 from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -129,6 +133,10 @@ class PreparationConfig(BasePreparationConfig):
     def row_shard_attention(self) -> bool:
         return self.parameters.row_shard_attention
 
+    @property
+    def tiered_moe_offload(self):
+        return self.parameters.tiered_moe_offload
+
     def __post_init__(self):
         if not isinstance(self.parameters, Glm53Parameters):
             raise TypeError("GLM-5.3 PreparationConfig requires Glm53Parameters")
@@ -198,7 +206,13 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def prefill_capacities(self):
-        return prefill_capacities(self.prefill_chunk_size)
+        alignment = row_shard_prefill_alignment(
+            row_shard_prefill=self.row_shard_prefill,
+            world_size=len(self.devices),
+            stream_overlap=self.stream_overlap and self.hosts is None,
+            supported_world_sizes=self.parameters.row_shard_prefill_world_sizes,
+        )
+        return aligned_prefill_capacities(self.prefill_chunk_size, alignment=alignment)
 
     @property
     def batch_capacities(self):
@@ -320,9 +334,25 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     transient = contextlib.ExitStack()
     if core_storage is not None:
         transient.enter_context(core_storage.transient())
+    from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+
+    tiered = TieredMoeAttachment.configure(
+        config.tiered_moe_offload,
+        model_tag="glm53",
+        num_layers=42, num_experts=288, hidden_size=4096,
+        intermediate_size=2048 // shard.world_size, top_k=8,
+        kernel_cache=config.kernel_cache,
+        checkpoint_key=TieredMoeAttachment.checkpoint_key_for(manifest),
+        s_active_decode=64, s_active_prefill=64,
+        is_sigmoid_router=True, k_dma=1, k_nvme=4,
+        rank=shard.rank, world_size=shard.world_size,
+    )
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, mtp=config.mtp,
                                 expert_activation=expert_activation,
-                                expand_expert_scales=config.expand_expert_scales, language_model_only=config.language_model_only)
+                                expand_expert_scales=config.expand_expert_scales,
+                                language_model_only=config.language_model_only,
+                                tiered_packer=tiered.packer)
+    tiered.bind_weights(weights, device=device, core_storage=core_storage)
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
@@ -435,13 +465,16 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                                                                hidden_size=4096, ipc=ipc)
             vocabulary_collective = create_all_gather_runtime(group, device,
                 max_rows=sample_rows, columns=154880, ipc=ipc)
-        identity = hashlib.sha256(json.dumps({"config": json.loads((snapshot / "config.json").read_text()),
+        tuning_payload = {"config": json.loads((snapshot / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
-            "contract": "glm5next.graph-inputs.v3", "vision": not config.language_model_only}, sort_keys=True).encode()).hexdigest()
+            "contract": "glm5next.graph-inputs.v3", "vision": not config.language_model_only}
+        tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
+        identity = hashlib.sha256(json.dumps({**tuning_payload, **tiered.identity_fields()}, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
-            device=device, checkpoint=identity, workload_schema="glm-text-stack-tp-v1",
+            device=device, checkpoint=tuning_identity, forward_namespace=tiered.identity_fields(),
+            workload_schema="glm-text-stack-tp-v1",
             numerical_policy="default", coordinator=coordinator,
             headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
         session.__enter__()
@@ -454,6 +487,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity, sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
             submission_sequence=sequence, **completion.buffers())
+        tiered.register_buffers(buffers)
         vision_state = vision_inputs = vision_prefill = vision_storage = None
         vision_owners = []
         if weights.vision is not None:
@@ -558,6 +592,8 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                                   blocks=blocks, context=context, shared_slab=prefill_storage.mla.slab,
                                   single_segment=remote)
                               if config.row_shard_attention and shard.world_size > 1 else None)
+        shared_kda_templates: dict[object, dict[str, object]] = {}
+        shared_mla_templates: dict[object, dict[str, object]] = {}
         for enabled in graph_modes:
             suffix = "-no-mtp" if config.mtp and not enabled else ""
             mode_inputs = tuple(field for field in forward_inputs if enabled or field != "draft_page_tables")
@@ -578,6 +614,8 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                             row_shard_prefill=mode == "prefill" and config.row_shard_prefill,
                             row_shard_attention=mode == "prefill" and config.row_shard_attention,
                             row_shard_exchange=row_shard_exchange if mode == "prefill" else None,
+                            kda_templates=shared_kda_templates if mode == "prefill" else None,
+                            mla_templates=shared_mla_templates if mode == "prefill" else None,
                             vocabulary_runtime=vocabulary_collective, coordinator=coordinator,
                             session=session, name=name, workspace=arena, feedback=feedback,
                             max_cache_pages=max_cache_pages, context=context, vision=vision_state,
@@ -626,6 +664,8 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                     add(name, operation, mode, capacity, 1, (*fields, "page_tables", *(("draft_page_tables",) if enabled else ()), *commands.buffers()), enabled=enabled)
     scratch.clear()
     metadata.clear()
+    shared_kda_templates.clear()
+    shared_mla_templates.clear()
     decoder_storage = prefill_storage = vision_storage = row_shard_exchange = None
     storage = vision_metadata = feedback = prefill_feedback = None
     if speculation is not None:
@@ -726,6 +766,10 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         compile_decoder=config.compile_decoder, progress=progress, cache_root=config.kernel_cache,
         retain_graphs=config.retain_graphs, materialize=materialize_cache, warmup_storage=core_storage,
         compile_kinds=_COMPILED_KINDS, retain_forwards=True)
+    tiered_export = tiered.export_kwargs(
+        stream=stream, graph_pool=graph_pool, core_storage=core_storage,
+        serving_graph_names=tuple(graphs.keys()),
+    )
     if core_storage is not None and config.stream_overlap and config.retain_graphs:
         # Preserve per-node stream priority attributes (CU_LAUNCH_ATTRIBUTE_PRIORITY)
         # when Helios instantiates exported graphs: CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH (1)
@@ -787,7 +831,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     resources = (scoring, weights, pool, requests, inputs, admission, commands, arena, forwards, decoders,
         decoder_storage, prefill_storage, scratch, metadata, compiled, stream, graph_pool, session, collective,
         prefill_collective, vocabulary_collective, coordinator, speculation, context,
-        vision_state, vision_inputs, vision_prefill, vision_storage, vision_owners)
+        vision_state, vision_inputs, vision_prefill, vision_storage, vision_owners, *tiered.resources())
     rebuild_components = {
         'tree.model.language_model.embed_tokens': 'embedding',
         'tree.model.language_model.norm': 'norm',
@@ -797,10 +841,12 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         'vision': 'vision',
     }
     return PreparedModel(rebuild_weights=declare_weights(weights, components=rebuild_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
-        max_active=config.max_active, resources=resources, session=session,
+        max_active=config.max_active, resources=resources, session=session, **tiered_export,
         forwards={name: compiled.get(name, forward) for name, forward in forwards.items()},
-        export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()), *completion.zero_ranges()),
+        export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()), *completion.zero_ranges(),
+                            *tiered.zero_ranges()),
         close_resources=(*((scoring,) if scoring is not None else ()),
+                         *tiered.close_resources(),
                          *(() if context is None else (context.heads, context.candidates)),
                          *(() if context is None or context.records is None else (context.records,)),
                          *shared_pages,

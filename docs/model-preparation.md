@@ -137,14 +137,18 @@ frontend/protocol tests and build Flare and Heliopause against the pinned
 revision. Compare rendered prompts and token
 IDs with upstream when changing encoder behavior.
 
-The preparation dependency tracks the `main` branch of
-`local-inference-lab/flashinfer` in `pyproject.toml`; `uv.lock` records the
-resolved commit. `.github/workflows/track-flashinfer-main.yml` checks
-`local-inference-lab/flashinfer` `main` every 15 minutes and updates `uv.lock`
-on `main` when it advances, so `uv sync --locked --extra prepare --extra test`
-tracks `main` without manual pin edits. To pull an unmerged commit ahead of the
-scheduled refresh, run `uv lock --upgrade-package flashinfer-python` or
-`python scripts/setup_preparation.py`.
+The preparation dependencies track the `main` branches of
+`local-inference-lab/flashinfer` (`flashinfer-python`) and
+`NVIDIA/hyperflare-inference` (`ignition` and `flare-heliopause`) in
+`pyproject.toml`; `uv.lock` records the resolved commits.
+`.github/workflows/track-flashinfer-main.yml` checks both upstream `main`
+branches every 15 minutes and updates `uv.lock` on `main` when either advances,
+so `uv sync --locked --extra test` tracks upstream `main` without manual pin
+edits. To pull a `main` commit ahead of the scheduled
+refresh, run `uv lock --upgrade-package flashinfer-python` or
+`uv lock --upgrade-package ignition --upgrade-package flare-heliopause`
+(both `NVIDIA/hyperflare-inference` packages must be upgraded together so `uv`
+advances their shared Git revision).
 For local FlashInfer development, install the sibling
 checkout explicitly with `uv pip install --python .venv/bin/python --no-deps -e ../flashinfer`;
 `uv sync --locked --extra prepare --extra test` restores the Git dependency.
@@ -541,12 +545,15 @@ serving configuration from the native core at short prompts as well. The
 recipe refuses a `rope_type` other than `default` or `yarn`, an
 `original_max_position_embeddings` other than 262144, and a `factor` whose
 context is not 64-aligned or exceeds 1048576. A scaled context is not
-measured on SM103 and planning rejects it there.
+measured on SM103 and planning rejects it there; DFlash2 speculation also
+rejects contexts above the pinned draft's 262144-token
+`max_position_embeddings`.
 
 Qwen defaults to 32 concurrent requests, five MTP draft tokens, and 128 target-token
 rows, with explicit flags and configuration taking precedence. Verification is
-rectangular: the default catalog covers five drafts per request through batch 16
-and three drafts at batch 32. A core's capacities are fixed at export.
+packed: concurrent requests share the physical target-token budget across
+ragged draft prefixes, with 21 packed graphs and 7 width-one graphs at the
+default concurrency. A core's capacities are fixed at export.
 
 `ignition export qwen3.8-flash --speculative-method dflash2` selects
 [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2)
@@ -557,8 +564,9 @@ captures completed zero-based layers 5, 15, 25, 35, and 45 after averaging its f
 hyperconnection streams. Five independent draft attention layers retain the last
 2,048 accepted target positions. These rings are included in continuation
 snapshots and restored with the target's GDN, QSA, PLE, and position state.
-Mixed prefill is rejected; separate prefill and verification graphs retain the
-same target arithmetic. `--online-mxfp8` converts the draft's eligible BF16
+Mixed prefill and YaRN contexts above the pinned draft's 262,144-token
+`max_position_embeddings` are rejected; separate prefill and verification graphs
+retain the same target arithmetic. `--online-mxfp8` converts the draft's eligible BF16
 projections, and `--draft-head-quantization nvfp4` or `mxfp8` prepares a separate
 proposal vocabulary head. Target weights retain checkpoint precision.
 
@@ -571,6 +579,14 @@ because its prompt and decode rows share one expert call. Shared experts and MTP
 retain their declared precision. Preparation records the resolved option in the
 plan and `PreparationManifest`; compatible weight reuse requires the packed
 layouts and activation scales prepared for that option.
+
+`ignition export qwen3.8-flash --expert-scale-compression csf` (or `qwen4-35b-a3b`)
+losslessly compresses NVFP4 routed-expert block scales on SM120/121 GPUs and
+retains compressed CSF scales during loading with one shared per-rank scratch
+buffer instead of expanding them into GPU memory. The option defaults to native
+uncompressed scale loading, requires SM120/121 GPUs and NVFP4 routed experts,
+cannot accompany `--tiered-moe-offload`, and is recorded in the plan,
+`PreparationManifest`, and cache identity.
 
 `ignition export qwen3.8-flash --gpus 0,1 --shard-hyperconnections` partitions
 the 320-wide hyperconnection bottleneck across ranks, including target and MTP
@@ -942,7 +958,9 @@ Use an ordinary export when first changing either head's weight format.
 `--vocabulary-parallel-sampling` keeps DeepSeek V4.1 proposal and verification
 probabilities on their vocabulary-owning GPUs. Only normalization statistics,
 selected-token probabilities, and residual winners cross ranks. The default is
-disabled. DeepSeek V4.1 requires TP4 for this option; its TP3 gather is unavailable.
+disabled. Single-host PCIe requires TP4 for this option because `DcpAllToAll`
+has no TP3 gather; cross-host SM121 (GB10) deployments over RoCE support TP3,
+TP4, and TP6.
 The option requires positive learned draft depth and supports BF16 or
 row-scaled FP8 Markov weights; NVFP4 Markov weights are unsupported. Target
 vocabulary weights and logits retain BF16 and FP32 precision. Full softmax and
@@ -1645,11 +1663,19 @@ comparison of BF16 cross-host reductions against single-host FP32 output.
 The `inkling-2-mini` alias selects
 [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini/tree/ed40e7da625f594fc9c4990f5f66be24873c22d7)
 at revision `ed40e7da625f594fc9c4990f5f66be24873c22d7`.
-The public checkpoint declares `Inkling2LoopForConditionalGeneration` and
+The `tml-d24-varloop-research` alias selects
+[`thinkingmachines/TML-d24-varloop-research`](https://huggingface.co/thinkingmachines/TML-d24-varloop-research/tree/657b53ba5da7baefe9ff15dca5cd25f5bd3dbaa2)
+at revision `657b53ba5da7baefe9ff15dca5cd25f5bd3dbaa2`, which shares the same
+looped geometry, quantization map, vision tower, and DSpark drafter while
+recording `loop_config.is_varloop: true` and serving as `TML-d24-varloop-research`.
+Both public checkpoints declare `Inkling2LoopForConditionalGeneration` and
 `model_type: inkling2_loop`.
 Mini reads its per-layer NVFP4/MXFP8 formats from `hf_quant_config.json`.
-The recipe targets one SM120 or SM121 GPU (qualified on GB10 SM121; SM120 is
-untested) and prepares text, vision, and the bundled DSpark drafter.
+The recipe targets one SM120 or SM121 GPU (`inkling-2-mini` is qualified on
+GB10 SM121 and RTX PRO 6000 Blackwell Max-Q Workstation Edition SM120;
+`tml-d24-varloop-research` is qualified on RTX PRO 6000 Blackwell Max-Q
+Workstation Edition SM120 only, and is untested on GB10) and prepares text,
+vision, and the bundled DSpark drafter.
 `--language-model-only` omits vision; `--no-mtp` omits drafting.
 
 Mini stores 24 target layers. Layers 6 through 17 execute three times, for 48
@@ -1697,10 +1723,18 @@ admission. Mini's sampling defaults are temperature 1, top-p 1, no top-k
 filter, and neutral penalties. TMLv0 prompt encoding defaults to reasoning
 effort 0.9.
 
-On one GB10 SM121 GPU (SM120 is untested), an exported native core at Mini's
+On one GB10 SM121 GPU, an exported `inkling-2-mini` native core at Mini's
 declared defaults (concurrency 8, 8192-token prefill chunks, 64 speculative
 target rows) passes all six service tests in `tests/server/test_inkling2_mini.py`
-with drafting disabled and with seven fixed drafts.
+with drafting disabled and with seven fixed drafts (`tml-d24-varloop-research`
+is untested on GB10). On one RTX PRO 6000 Blackwell Max-Q Workstation Edition
+SM120 GPU with pinned FlashInfer `994df9c4`, both `inkling-2-mini` and
+`tml-d24-varloop-research` pass the checkpoint CUDA unit suites
+(`test_inkling2_kernels_cuda.py`, `test_inkling2_mini.py`, and
+`test_inkling2_dspark_cuda.py`), and exported native cores at Mini's declared
+defaults pass the six-test plain-decode and fixed-draft suites and the
+five-test adaptive-draft suite with positive draft acceptance (service runs
+measured against `NVIDIA/hyperflare-inference` revision `b9cac839`).
 The tests cover text, streamed reasoning, tools, request isolation, prefix restore
 and branching above 8192 tokens, four ordered images across a prefill boundary,
 image-prefix reuse, and four concurrent image requests. Fixed-depth drafting
@@ -1900,15 +1934,16 @@ selected GPUs.
 
 | Recipe | Draft tokens | Verification layout | Speculative graphs at default concurrency | Maximum drafts at batch 32 |
 |---|---:|---|---:|---:|
-| Qwen3.8 Flash, GLM 5.3 | 5 | Rectangular | 34 | 3 |
-| Step-5 | 3 | Rectangular | 24 | 3 |
+| Qwen3.8 Flash | 5 | Packed | 21 packed + 7 width-one | Up to 5, sharing 128 rows across requests |
+| GLM 5.3 | 5 | Rectangular | 27 | 3 |
+| Step-5 | 3 | Rectangular | 21 | 3 |
 | DeepSeek V4, MiniMax M3.1 | 5 | Packed | 64 packed + 6 width-one | Up to 5, sharing 128 rows across requests |
 | DeepSeek V4.1, MiMo V2.6 Pro, Kimi K3, Kimi K3.1 Pro, Nemotron Bolt, Qwen3.8 27B | 7 | Packed | 64 packed + 6 width-one | Up to 7, sharing 128 rows across requests |
-| Gemma 4 | 5 | Rectangular | 10 at concurrency 4 | Not prepared at default concurrency |
+| Gemma 4 | 5 | Rectangular | 7 at concurrency 4 | Not prepared at default concurrency |
 | Muse Spark | 7 | Packed | 49 packed + 3 width-one at concurrency 4 | Not prepared above concurrency 4 |
 
 The 128-row rectangular catalogs cover full draft depth through batch 16.
-Gemma 4's six-row default covers five drafts at batch 1 and two at batch 2,
+Gemma 4's six-row default covers five drafts at batch 1 and one at batch 2,
 with width-one execution at batch 4. The counts include
 width-one speculative graphs and exclude ordinary decode, prefill, maintenance,
 and vision graphs. Capturing full rectangular depth at batch 32 requires 192 rows
@@ -2002,11 +2037,12 @@ Select a subset of a core's captured execution capacities:
 
 `--mtp-draft-tokens N` limits each round to N drafts plus its pending input.
 `--mtp-draft-tokens 0` selects ordinary prefill, decode, and prefix-cache graphs
-without draft execution or draft-state updates. Speculative exports contain
-these ordinary graphs by default. Ignition's `--mtp-only` omits their construction,
-tuning, compilation, and capture, reducing preparation resources and core graph
-count. It requires positive draft depth and rejects `--no-mtp`; cores exported
-with it reject native `--mtp-draft-tokens 0`. Adaptive width-one rounds retain draft state so
+without draft execution or draft-state updates. Speculative exports omit these
+ordinary graphs by default to reduce preparation resources and core graph count;
+cores exported without `--include-no-mtp` reject native `--mtp-draft-tokens 0`.
+Ignition's `--include-no-mtp` additionally constructs, tunes, compiles, and
+captures the MTP-disabled execution mode; it requires positive draft depth and
+rejects `--no-mtp`. Adaptive width-one rounds retain draft state so
 later rounds can resume speculation. Ignition's `--no-mtp` excludes the draft model
 during preparation. `--mtp-adaptive-verification` selects among the loaded
 widths; `--no-mtp-adaptive-verification` selects the fixed width where captured,

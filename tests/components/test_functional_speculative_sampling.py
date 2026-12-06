@@ -3,6 +3,8 @@
 
 """Runtime sampler operands and commit outputs have independent invocation storage."""
 
+import os
+
 import pytest
 import torch
 
@@ -14,8 +16,8 @@ from hyperflare_recipes.components.speculation import (
 from ignition.preparation.triton import PreparedTriton
 
 
-def request_state(batch=2, vocabulary=64):
-    state = DeviceRequestState.allocate("cpu", vocab_size=vocabulary, capacity=batch)
+def request_state(batch=2, vocabulary=64, device="cpu"):
+    state = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=batch)
     for slot in range(batch):
         state.admit(slot, RequestAdmission(generation=slot + 1, seed=9 + slot, max_new_tokens=24,
                     temperature=1., top_k=0, top_p=1., eos_token_ids=()), [1, 2], consumed_tokens=2)
@@ -328,29 +330,31 @@ def test_idle_completion_record_traces_without_host_tensor_constants(tokens, con
 
 
 @pytest.mark.parametrize("functional", [False, True])
-def test_narrowed_commit_reports_declared_verification_width(functional):
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires FLARE_RUN_CUDA_TESTS=1"))])
+def test_narrowed_commit_reports_declared_verification_width(functional, device):
     from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 
-    state = request_state(batch=2)
-    slots, generations, live = metadata(batch=2)
-    inputs = torch.tensor([[3, 4, 5, 6], [3, 4, 5, 6]])
-    acceptance = SpeculativeAcceptance.allocate(2, 4, "cpu")
+    state = request_state(batch=2, device=device)
+    slots, generations, live = (tensor.to(device) for tensor in metadata(batch=2))
+    inputs = torch.tensor([[3, 4, 5, 6], [3, 4, 5, 6]], device=device)
+    acceptance = SpeculativeAcceptance.allocate(2, 4, device)
     acceptance.token_ids.copy_(inputs + 1)
     acceptance.proposed_count.fill_(3)
     acceptance.accepted_drafts.fill_(2)
     acceptance.offered_drafts.fill_(3)
     acceptance.valid.fill_(True)
     acceptance.survival.fill_(0.5)
-    completion = CompletionOutputs.allocate((2, 2, VECTOR_TOKENS_FIELD + 8), device="cpu")
+    completion = CompletionOutputs.allocate((2, 2, VECTOR_TOKENS_FIELD + 8), device=device)
     commit = PreparedSpeculativeStateCommit(
         state, acceptance, inputs, slots, generations, live,
-        completion, torch.tensor([0], dtype=torch.int32), torch.tensor([13]),
+        completion, torch.tensor([0], dtype=torch.int32, device=device), torch.tensor([13], device=device),
         logprobs=RecordingLogprobs(), verification_width=8,
     )
     commit.prepare()
     if functional:
         commit.functional()
-        commit(torch.zeros((2, 4, 64)), acceptance=acceptance, inputs=inputs)
+        commit(torch.zeros((2, 4, 64), device=device), acceptance=acceptance, inputs=inputs)
     else:
         commit()
     records = completion.records[0]

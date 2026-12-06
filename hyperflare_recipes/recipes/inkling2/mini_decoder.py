@@ -31,14 +31,21 @@ class PreparedLoopLayer(PreparedLayer):
             norms = weights.input_norms if len(weights.input_norms) == 3 else weights.input_norms * 3
             base = 4 * core_offset
             ctrl = weights.controllers
-            self.gates = tuple(PreparedMessageGate(gate_w, norm_w, stream_idx=base + i,
-                num_streams=num_cross_pass_streams, tokens=tokens, hidden=text.hidden, eps=text.eps,
-                examples=examples) for i, (gate_w, norm_w) in enumerate(
-                zip((ctrl.q, ctrl.k, ctrl.v, ctrl.mlp), (*norms, weights.mlp_norm), strict=True)))
             if len(weights.input_norms) == 1:
                 self.shared_qkv_cat = PreparedSharedQKVNormCat(weights.input_norms[0],
                     base_stream=base, num_streams=num_cross_pass_streams, tokens=tokens,
-                    hidden=text.hidden, eps=text.eps, device=weights.router.device, examples=examples)
+                    hidden=text.hidden, eps=text.eps, device=weights.router.device, examples=examples,
+                    gates=(ctrl.q, ctrl.k, ctrl.v))
+            if self.shared_qkv_cat is not None and self.shared_qkv_cat.use_fused_decode:
+                mlp_gate = PreparedMessageGate(ctrl.mlp, weights.mlp_norm, stream_idx=base + 3,
+                    num_streams=num_cross_pass_streams, tokens=tokens, hidden=text.hidden, eps=text.eps,
+                    examples=examples)
+                self.gates = (None, None, None, mlp_gate)
+            else:
+                self.gates = tuple(PreparedMessageGate(gate_w, norm_w, stream_idx=base + i,
+                    num_streams=num_cross_pass_streams, tokens=tokens, hidden=text.hidden, eps=text.eps,
+                    examples=examples) for i, (gate_w, norm_w) in enumerate(
+                    zip((ctrl.q, ctrl.k, ctrl.v, ctrl.mlp), (*norms, weights.mlp_norm), strict=True)))
 
     def _build_experts(self, source, weights, routes, *, tokens, mode, session, workspace, name, example):
         del source, routes, mode, session, workspace, name, example
@@ -54,20 +61,23 @@ class PreparedLoopLayer(PreparedLayer):
             dests = self.input_mix.mix((*state.blocks, state.partial))
             if self.shared_qkv_cat is not None:
                 h = dests[0]
-                cat_q, cat_k, cat_v = self.shared_qkv_cat(h, n0, n1, probs)
-                if self.shared_qkv_cat.use_fused_mix:
-                    streams = self.shared_qkv_cat.mix_qkv(
-                        h, n0, n1, probs,
-                        self.gates[0].compute_fg(cat_q),
-                        self.gates[1].compute_fg(cat_k),
-                        self.gates[2].compute_fg(cat_v),
-                    )
+                if self.shared_qkv_cat.use_fused_decode:
+                    streams = self.shared_qkv_cat.forward_fused(h, n0, n1, probs)
                 else:
-                    streams = (
-                        self.gates[0].apply_with_cat(h, cat_q, n0, n1, probs),
-                        self.gates[1].apply_with_cat(h, cat_k, n0, n1, probs),
-                        self.gates[2].apply_with_cat(h, cat_v, n0, n1, probs),
-                    )
+                    cat_q, cat_k, cat_v = self.shared_qkv_cat(h, n0, n1, probs)
+                    if self.shared_qkv_cat.use_fused_mix:
+                        streams = self.shared_qkv_cat.mix_qkv(
+                            h, n0, n1, probs,
+                            self.gates[0].compute_fg(cat_q),
+                            self.gates[1].compute_fg(cat_k),
+                            self.gates[2].compute_fg(cat_v),
+                        )
+                    else:
+                        streams = (
+                            self.gates[0].apply_with_cat(h, cat_q, n0, n1, probs),
+                            self.gates[1].apply_with_cat(h, cat_k, n0, n1, probs),
+                            self.gates[2].apply_with_cat(h, cat_v, n0, n1, probs),
+                        )
             else:
                 streams = tuple(gate(dest, n0, n1, probs)
                                 for gate, dest in zip(self.gates[:3], dests, strict=True))
@@ -149,8 +159,19 @@ class PreparedLoopDecoder(PreparedDecoder):
         else:
             self.logits = self.gather = self.head = None
         self.first_token = torch.full((1,), weights.rank * weights.embedding.shape[0], dtype=torch.int64, device=device)
-        self.auxiliary = (example("auxiliary", (tokens, len(weights.config.draft.taps), text.hidden))
-                          if weights.draft is not None else None)
+        self.context_capture = None
+        if weights.draft is not None and hasattr(weights.config.draft, "attention"):
+            from hyperflare_recipes.components.dflash2 import PreparedContextCapture
+
+            draft_cfg = weights.config.draft
+            self.context_capture = PreparedContextCapture(
+                metadata, text.hidden * len(draft_cfg.target_layers), draft_cfg.attention.window,
+                compact_prefill=(mode == "prefill"),
+            ).functional()
+            self.auxiliary = example("dflash_auxiliary", self.context_capture.shape)
+        else:
+            self.auxiliary = (example("auxiliary", (tokens, len(weights.config.draft.taps), text.hidden))
+                              if weights.draft is not None else None)
         self.local_logits = scratch.local_logits
         embedded = example("embedded", (tokens, text.hidden))
         self.embedding_norm = PreparedTorchRMSNorm(embedded, weights.embedding_norm, example("normalized_embedding", embedded.shape),
@@ -171,6 +192,8 @@ class PreparedLoopDecoder(PreparedDecoder):
             self.vision_state.inject(m, hidden)
         hidden = torch.where((m.positions >= 0)[:, None], hidden, 0)
         state, records, taps = ResidualState((), hidden), [], []
+        capture = self.context_capture.begin(m) if self.context_capture is not None else None
+        dflash_taps = () if self.context_capture is None else w.config.draft.target_layers
         prelude = cross_pass = None
         for visit, (layer, (index, pass_index)) in enumerate(zip(self.layers, self.visits, strict=True)):
             if t.loop is not None and index == t.loop.core_start:
@@ -180,7 +203,10 @@ class PreparedLoopDecoder(PreparedDecoder):
                     s0, s1 = (*state.blocks[len(prelude.blocks) + 1:], state.partial)
                     cross_pass = self.cross_pass_router(s0, s1)
                     state = prelude
-            if w.draft is not None and visit in w.config.draft.taps:
+            if self.context_capture is not None:
+                if visit in dflash_taps:
+                    self.context_capture(capture, state.partial, dflash_taps.index(visit) * t.hidden)
+            elif w.draft is not None and visit in w.config.draft.taps:
                 taps.append(state.partial)
             state, record = layer(state, m, cross_pass if pass_index > 0 else None)
             if self.mode == "verify":
@@ -189,9 +215,15 @@ class PreparedLoopDecoder(PreparedDecoder):
         if not self.need_output:
             return None, None, None, tuple(records)
         normalized = self.output_mix((*state.blocks, state.partial))[0]
-        if w.draft is not None:
-            taps.append(normalized)
-        auxiliary = torch.stack(taps, dim=1) if taps else None
+        if self.context_capture is not None:
+            final_tap = len(self.visits)
+            if final_tap in dflash_taps:
+                self.context_capture(capture, normalized, dflash_taps.index(final_tap) * t.hidden)
+            auxiliary = capture[0]
+        else:
+            if w.draft is not None:
+                taps.append(normalized)
+            auxiliary = torch.stack(taps, dim=1) if taps else None
         if not self.sample:
             return None, None, auxiliary, tuple(records)
         sampled_hidden = normalized[m.sample_indices]

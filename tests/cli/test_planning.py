@@ -17,6 +17,7 @@ from ignition.errors import CapacityError, UsageError
 from ignition.declaration import Checkpoint, RankCosts, Recipe, SamplingDefaults, SamplingRange
 from ignition.parameters import (
     MixedPrefillParameters,
+    ParameterContext,
     PromptLogprobsParameters,
     RecipeParameters,
     SpeculationParameters,
@@ -149,6 +150,27 @@ def test_vocabulary_sampling_selects_tp4_and_rejects_tp3_hosts():
         derive(model=RECIPE, gpus=gpus[:3], parameters=params)
 
 
+def test_vocabulary_sampling_and_row_shard_accept_sm121_tp3_hosts():
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+
+    params = replace(
+        RECIPE.parameters,
+        max_concurrency=4,
+        vocabulary_parallel_sampling=True,
+        row_shard_prefill=True,
+    )
+    sm121_gpus = tuple(spark(i, 120) for i in range(3))
+    auto_plan = derive(model=RECIPE, gpus=sm121_gpus, parameters=params)
+    assert auto_plan.world_size == 3
+    assert auto_plan.parameters.vocabulary_parallel_sampling is True
+    assert auto_plan.parameters.row_shard_prefill is True
+
+    selected_plan = derive(model=RECIPE, gpus=sm121_gpus, selected=(0, 1, 2), parameters=params)
+    assert selected_plan.world_size == 3
+    assert selected_plan.parameters.vocabulary_parallel_sampling is True
+    assert selected_plan.parameters.row_shard_prefill is True
+
+
 @pytest.mark.parametrize("filtering", [{"ranges": {"top_p": SamplingRange(.95, 1.)}}, {"top_p": .95},
                                        {"top_k": 20}, {"min_p": .05}])
 def test_vocabulary_sampling_rejects_declared_token_filtering(filtering):
@@ -206,7 +228,7 @@ def test_proposal_precision_is_independent_plan_metadata(draft, markov, monkeypa
     assert values.get("speculation.markov_head_quantization", "") == (markov or "")
     if draft or markov:
         with pytest.raises(UsageError, match="positive learned"):
-            derive(model=model, parameters=replace(params, speculation=replace(DRAFTING, draft_tokens=0)))
+            derive(model=model, parameters=replace(params, speculation=replace(DRAFTING, draft_tokens=0, mtp_only=False)))
 
 
 def test_mla_arithmetic_is_explicit_plan_metadata_without_changing_capacity():
@@ -416,12 +438,12 @@ def test_speculation_settings_select_weights_rows_and_pages():
 
 
 def test_speculation_settings_are_validated_and_described():
-    assert DRAFTING.widths == (1, 2, 3, 4) and DRAFTING.fixed_width is None
+    assert DRAFTING.widths == (1, 2, 4) and DRAFTING.fixed_width is None
     fixed = SpeculationParameters(2, adaptive=False)
     assert fixed.widths == (1, 2, 3) and fixed.fixed_width == 3
     assert SpeculationParameters(0).widths == (1,) and SpeculationParameters(0, adaptive=False).fixed_width == 1
     record = derive(speculation=SpeculationParameters(5)).to_dict()["speculation"]
-    assert record == {"draft_tokens": 5, "adaptive": True, "mtp_only": False,
+    assert record == {"draft_tokens": 5, "adaptive": True, "mtp_only": True,
                       "packed_verification": False, "draft_prefix_selection": "cpu"}
     assert derive(speculation=SpeculationParameters(5, packed_verification=True, graph_budget=64)).to_dict()["speculation"]["packed_verification"]
     assert display.speculation(None) == "off"
@@ -454,9 +476,18 @@ def test_prefill_chunk_defaults_to_the_recipe_and_accepts_an_override():
         derive(reserve=16, prefill_chunk=65536)
 
 
+def default_world_sizes(recipe, checkpoint=None):
+    target = recipe.checkpoints[0] if checkpoint is None else checkpoint
+    sizes = recipe.checkpoint_tensor_parallel(target)
+    if recipe.parameters is None:
+        return sizes
+    context = ParameterContext(recipe=recipe, checkpoint=target, root=recipe.parameters, defaults=recipe.parameters)
+    return recipe.parameters.filter_world_sizes(sizes, context)
+
+
 @pytest.mark.parametrize("model,world_size,packed", [
     pytest.param(ResolvedModel(recipe, checkpoint),
-                 recipe.checkpoint_tensor_parallel(checkpoint)[-1] if recipe.name == "mimo_v2" else recipe.tensor_parallel[0],
+                 default_world_sizes(recipe, checkpoint)[-1 if recipe.name == "mimo_v2" else 0],
                  recipe.speculation.packed_verification, id=checkpoint.alias)
     for recipe in recipes() if recipe.speculation is not None for checkpoint in recipe.checkpoints
 ])
@@ -477,7 +508,8 @@ def test_cli_plan_resolves_recipe_configuration_and_flag_defaults(tmp_path, mode
         (4, 4096, 6) if model.recipe.name == "gemma4" else
         (4, 4096, 32) if model.recipe.name == "muse_spark" else
         (8, 8192, 64) if model.recipe.name == "inkling2_mini" else
-        (8, 4096, 128) if model.recipe.name == "inkling2" else (32, 4096, 128)
+        (8, 4096, 128) if model.recipe.name in ("inkling2", "ergo") else
+        (32, 8192, 256) if model.recipe.name == "inkling2_parallax" else (32, 4096, 128)
     )
     if expected is None:
         expected = default_tuple
@@ -490,7 +522,9 @@ def test_cli_plan_resolves_recipe_configuration_and_flag_defaults(tmp_path, mode
         )
     args = parse_args(["export", model.checkpoint.alias, *flags], recipes=recipes())
     devices = tuple(gpu(index, 95) for index in range(world_size))
-    if model.recipe.name != "mimo_v2":
+    if model.checkpoint.alias == "ergo-mxfp8":
+        devices = tuple(replace(device, total_bytes=512 * GIB, free_bytes=511 * GIB) for device in devices)
+    elif model.recipe.name != "mimo_v2":
         devices = tuple(replace(device, total_bytes=256 * GIB, free_bytes=255 * GIB) for device in devices)
     host = preparation.Host(devices, None)
     if expected[0] > model.recipe.max_concurrency:
@@ -652,7 +686,7 @@ def test_draft_body_quantization_requires_dflash2_and_positive_depth():
     with pytest.raises(UsageError, match="positive learned draft depth"):
         params = replace(
             RECIPE.parameters, max_concurrency=1,
-            speculation=replace(RECIPE.speculation, draft_tokens=0, method="dflash2", graph_budget=None),
+            speculation=replace(RECIPE.speculation, draft_tokens=0, mtp_only=False, method="dflash2", graph_budget=None),
             draft_quantization=replace(RECIPE.parameters.draft_quantization, draft_body_quantization="mxfp8"),
         )
         planning.fit(RECIPE, RECIPE.checkpoints[0], devices, parameters=params, reserve_bytes=0)
@@ -790,9 +824,9 @@ def test_explicit_gpus_set_the_tensor_parallel_size():
         derive(gpus=gpus, selected=(0, 1, 2))
     with pytest.raises(UsageError, match="names a GPU this host does not have"):
         derive(gpus=gpus, selected=(4,))
-    with pytest.raises(CapacityError, match="not an SM103, SM120, or SM121 device"):
+    with pytest.raises(CapacityError, match="not an SM87, SM103, SM110, SM120, or SM121 device"):
         derive(gpus=(gpu(0, 95, (9, 0)),), selected=(0,))
-    with pytest.raises(CapacityError, match="pair needs 2 or 4 SM103, SM120, or SM121 GPUs; this host has 1"):
+    with pytest.raises(CapacityError, match="pair needs 2 or 4 SM87, SM103, SM110, SM120, or SM121 GPUs; this host has 1"):
         derive(PAIR, (gpu(0, 95),))
 
 
@@ -1100,16 +1134,15 @@ def test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields(monke
     from importlib import import_module
     from ignition.preparation.bootstrap import BasePreparationConfig
 
-    bootstrap_name = {"kimi31": "kimi3", "inkling2_mini": "inkling2"}.get(recipe.name, recipe.name)
+    bootstrap_name = {"kimi31": "kimi3", "inkling2_mini": "inkling2", "qwen4_35b": "qwen38"}.get(recipe.name, recipe.name)
     bootstrap = import_module(f"hyperflare_recipes.recipes.{bootstrap_name}.bootstrap")
     assert issubclass(bootstrap.PreparationConfig, BasePreparationConfig)
 
-    world = min(recipe.tensor_parallel)
+    world = min(default_world_sizes(recipe))
     devices = tuple(replace(gpu(i, 4096), total_bytes=4096 * GIB) for i in range(world))
     params = replace(
-        recipe.parameters,
+        recipe.parameters.without_speculation(),
         max_concurrency=4,
-        speculation=None,
         prefill_chunk=8192,
         autotune_effort="audit",
         compile_workers=3,

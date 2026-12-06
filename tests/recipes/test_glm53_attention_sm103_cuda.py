@@ -138,6 +138,37 @@ def test_prefill_slab_attention_matches_physical_selection(cache):
     assert _relative(output, _reference(query, cache, physical, physical_counts)) < 6e-3
 
 
+def test_prefill_graph_rebinds_logical_indices_and_page_table(cache):
+    from hyperflare_recipes.components.sparse_mla_sm103 import Sm103PrefillSparseMLA
+
+    rows, pages = 9, 8
+    query = torch.zeros((rows, HEADS, 512), device="cuda", dtype=torch.bfloat16)
+    indices = torch.full((rows, 257), -1, device="cuda", dtype=torch.int32)
+    counts = torch.zeros(rows, device="cuda", dtype=torch.int32)
+    table = torch.zeros(pages, device="cuda", dtype=torch.int32)
+    end = torch.tensor([pages * 256], device="cuda", dtype=torch.int64)
+    attention = _prepared(lambda session: Sm103PrefillSparseMLA(query, cache, indices, counts, table, end,
+        torch.empty_like(query), caps=types.SimpleNamespace(softmax_scale=SCALE), session=session, name="prefill",
+        workspace=None).functional(session=session))
+    live_query = torch.randn_like(query)
+    live_indices = torch.empty((rows, 258), device="cuda", dtype=torch.int32)[:, 1:]
+    live_table = torch.randperm(PAGES, device="cuda").int()[:pages]
+    live_indices.random_(0, pages * 256)
+    counts.copy_(torch.arange(rows, device="cuda", dtype=torch.int32) * 32)
+    attention(live_query, live_indices, counts, live_table, end)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = attention(live_query, live_indices, counts, live_table, end)
+    for shift in (5, 17):
+        live_table.copy_(live_table.roll(1))
+        live_indices.add_(shift).remainder_(pages * 256)
+        live_query.neg_()
+        graph.replay()
+        physical = live_table[live_indices.long() // 256] * 256 + live_indices % 256
+        assert torch.count_nonzero(output[0]) == 0
+        assert _relative(output, _reference(live_query, cache, physical, counts)) < 6e-3
+
+
 def test_index_selection_matches_exact_top_k(cache):
     from b12x.attention.dsa_indexer.reference import pack_index_k_cache_reference, paged_decode_logits_reference
 

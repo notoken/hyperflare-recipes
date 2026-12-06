@@ -15,13 +15,17 @@ from pathlib import Path
 import torch
 
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+from hyperflare_recipes.components.prefill_capacity import (
+    aligned_prefill_capacities,
+    row_shard_prefill_alignment,
+)
 from hyperflare_recipes.components.prompt_logprobs import (
     PreparedScoredPrefill, PromptScoring, prefill_graph_count, prefill_modes,
     terminal_prefill_capacities,
 )
 
 from ignition.components.capacity import (
-    speculative_token_capacity, batch_capacities, prefill_capacities,
+    speculative_token_capacity, batch_capacities,
     request_capacity, serving_modes,
 )
 from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -195,6 +199,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.row_shard_attention
 
     @property
+    def tiered_moe_offload(self):
+        return self.parameters.tiered_moe_offload
+
+    @property
     def packed_verification(self) -> bool:
         return bool(self.parameters.speculation and self.parameters.speculation.packed_verification)
 
@@ -252,6 +260,8 @@ class PreparationConfig(BasePreparationConfig):
             raise TypeError("stream_overlap must be a boolean")
         if self.row_shard_attention and not self.row_shard_prefill:
             raise ValueError("row_shard_attention requires row_shard_prefill")
+        if self.tiered_moe_offload.enabled and self.row_shard_prefill:
+            raise ValueError("tiered_moe_offload cannot accompany row_shard_prefill")
         placements = tuple(zip(self.hosts or ("",) * len(self.devices), self.devices))
         if self.sm103 is not None and (not isinstance(self.sm103, SM103Config)
                 or self.hosts is not None or self.kernel_cache is None):
@@ -271,12 +281,20 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
             if self.markov_head_quantization not in (None, "fp8"):
                 raise ValueError("reference SM103 Markov head quantization must be None or 'fp8'")
-        worlds = (1,) if self.sm103 is not None else (3, 4, 6)
+        worlds = (1,) if self.sm103 is not None else ((2, 3, 4, 6) if self.tiered_moe_offload.enabled else (3, 4, 6))
         if (not isinstance(self.devices, tuple) or len(self.devices) not in worlds
                 or len(set(placements)) != len(self.devices)
                 or self.hosts is not None and (not isinstance(self.hosts, tuple) or len(self.hosts) != len(self.devices))
                 or any(type(d) is not int or d < 0 for d in self.devices)):
-            raise ValueError("DeepSeek V4.1 Flash preparation requires three, four, or six distinct GPUs, or explicit SM103 TP1 preparation")
+            raise ValueError("DeepSeek V4.1 Flash preparation requires three, four, or six distinct GPUs, TP2 with --enable-offload, or explicit SM103 TP1 preparation")
+        spans_hosts = self.hosts is not None and len(set(self.hosts)) > 1
+        if len(self.devices) == 3 and not spans_hosts and (
+            self.vocabulary_parallel_sampling or self.row_shard_prefill
+        ):
+            raise ValueError(
+                "TP3 vocabulary-parallel sampling and row-sharded prefill require cross-host RoCE ranks;"
+                " single-host PCIe TP3 has no native TP3 gather"
+            )
         from ignition.planning import host_shape_error
 
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
@@ -303,7 +321,13 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def prefill_capacities(self):
-        return prefill_capacities(self.prefill_chunk_size)
+        alignment = row_shard_prefill_alignment(
+            row_shard_prefill=self.row_shard_prefill,
+            world_size=len(self.devices),
+            stream_overlap=self.stream_overlap,
+            supported_world_sizes=self.parameters.row_shard_prefill_world_sizes,
+        )
+        return aligned_prefill_capacities(self.prefill_chunk_size, alignment=alignment)
 
     @property
     def batch_capacities(self):
@@ -1276,6 +1300,26 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         and max(config.prefill_capacities, default=0) >= 512
         and (not coordinator.spans_hosts or config.row_shard_prefill)
     )
+    from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+
+    tiered = TieredMoeAttachment.configure(
+        config.tiered_moe_offload,
+        model_tag="deepseek41",
+        num_layers=40,
+        num_experts=384,
+        hidden_size=5120,
+        intermediate_size=2304 // shard.world_size,
+        top_k=6,
+        kernel_cache=config.kernel_cache,
+        checkpoint_key=TieredMoeAttachment.checkpoint_key_for(manifest),
+        s_active_decode=96,
+        s_active_prefill=128,
+        router_score_mode="sqrtsoftplus",
+        k_dma=1,
+        k_nvme=4,
+        rank=shard.rank,
+        world_size=shard.world_size,
+    )
     dfly_identity = None
     with core_storage.transient():
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
@@ -1286,7 +1330,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     markov_head_quantization=None if config.is_dfly2 else config.markov_head_quantization,
                                     vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
                                     engram_full_projection=load_engram_full,
-                                    row_shard_attention=config.row_shard_attention)
+                                    row_shard_attention=config.row_shard_attention,
+                                    tiered_packer=tiered.packer,
+                                    share_expert_slabs=tiered.shares_resident_slabs)
         if config.is_dfly2:
             dfly_snapshot = Path(config.draft_checkpoint).resolve()
             dfly_manifest = inspect_indexed_checkpoint(dfly_snapshot)
@@ -1312,6 +1358,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 allocated_bytes=weights.allocated_bytes + dfly_weights.allocated_bytes,
             )
         release_unused()
+    tiered.bind_weights(weights, device=device, core_storage=core_storage)
     if progress is not None:
         progress("Target head: BF16 checkpoint weights with FP32 accumulation and logits")
     transient = contextlib.ExitStack()
@@ -1366,17 +1413,19 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 group, device, max_rows=verification_samples, columns=512 * shard.world_size,
                 ipc=core_storage.peer_storage))
         tables = replace(tables, readiness_runtime=collective)
-        identity_payload = {"config": json.loads((metadata_path / "config.json").read_text()),
+        tuning_payload = {"config": json.loads((metadata_path / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
             "contract": "deepseek41.graph-inputs.v1"}
         if dfly_identity is not None:
-            identity_payload["speculative_method"] = "dfly2"
-            identity_payload["dfly2"] = dfly_identity
+            tuning_payload["speculative_method"] = "dfly2"
+            tuning_payload["dfly2"] = dfly_identity
+        tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
+        identity_payload = {**tuning_payload, **tiered.identity_fields()}
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
-            device=device, checkpoint=identity,
+            device=device, checkpoint=tuning_identity, forward_namespace=tiered.identity_fields(),
             workload_schema="deepseek41-text", numerical_policy="default", coordinator=coordinator,
             headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
         session.__enter__()
@@ -1418,6 +1467,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
             sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
             submission_sequence=sequence, **completion.buffers())
+        tiered.register_buffers(buffers)
         lookahead_inputs = (
             LookaheadInputs.allocate(config.prefill_chunk_size, config.request_capacity, device)
             if tables.prefetch_mailboxes else None
@@ -1600,6 +1650,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
             materialize=materialize, warmup_storage=core_storage,
             compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
+        tiered_export = tiered.export_kwargs(
+            stream=stream, graph_pool=graph_pool, core_storage=core_storage,
+            serving_graph_names=tuple(graphs.keys()),
+        )
+    except Exception:
+        tiered.close()
+        raise
     finally:
         if feature_pool is not None:
             feature_pool.materialize()
@@ -1675,17 +1732,18 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         weight_components += ("replicated_attention",)
     model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
+        **tiered_export,
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
-                           *storage_ranges(disposable), *completion.zero_ranges()),
+                           *storage_ranges(disposable), *completion.zero_ranges(), *tiered.zero_ranges()),
         export_events=tables.events(),
         embedding_catalog=tables.resident_catalog(),
         core_data=tables if rank == 0 else None,
         resources=(scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
             compiled, stream, graph_pool, session,
             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, coordinator, speculation, confidence,
-            vision_state, vision_inputs, vision_prefill, feature_pool),
+            vision_state, vision_inputs, vision_prefill, feature_pool, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
-            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective) if c is not None)))
+            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, *tiered.close_resources()) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     return model

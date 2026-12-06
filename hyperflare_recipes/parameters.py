@@ -11,6 +11,7 @@ from typing import Any, ClassVar
 
 from ignition.errors import UsageError
 from ignition.parameters import (
+    EXPLICIT_FLAGS_ATTR,
     ParameterContext,
     ParameterGroup,
     ParameterScope,
@@ -290,10 +291,13 @@ class OnlineMXFP8Parameters(ParameterGroup):
     default_scope: str = "all"
     supported_scopes: tuple[str, ...] = ("all",)
     inherit_dflash2_draft_body: bool = True
+    requires_speculation: bool = False
 
     def __post_init__(self):
         if self.default_scope not in self.supported_scopes:
             raise ValueError("online MXFP8 default_scope must belong to supported_scopes")
+        if type(self.requires_speculation) is not bool:
+            raise TypeError("online MXFP8 requires_speculation must be a boolean")
 
     @property
     def effective_scope(self) -> str:
@@ -309,6 +313,28 @@ class OnlineMXFP8Parameters(ParameterGroup):
         patched = replace(self, scope=self.default_scope)
         super(OnlineMXFP8Parameters, patched).add_arguments(parser, context, include_multi_host=include_multi_host)
 
+    def explicit_speculation_flags(self, args: Any, context: ParameterContext) -> list[str]:
+        given = super().explicit_speculation_flags(args, context)
+        if not self.requires_speculation:
+            return given
+        recorded = getattr(args, EXPLICIT_FLAGS_ATTR, None)
+        if isinstance(recorded, dict):
+            if "online_mxfp8" in recorded:
+                given.append("--online-mxfp8")
+            if len(self.supported_scopes) > 1 and "online_mxfp8_scope" in recorded:
+                given.append("--online-mxfp8-scope")
+        else:
+            if bool(getattr(args, "online_mxfp8", False)):
+                given.append("--online-mxfp8")
+            if len(self.supported_scopes) > 1 and getattr(args, "online_mxfp8_scope", None) is not None:
+                given.append("--online-mxfp8-scope")
+        return given
+
+    def reset_speculation_fields(self) -> OnlineMXFP8Parameters:
+        if not self.requires_speculation:
+            return super().reset_speculation_fields()
+        return replace(self, enabled=False, scope=None)
+
     def validate(self, context: ParameterContext) -> None:
         if self.scope is not None:
             if self.scope not in self.supported_scopes:
@@ -317,6 +343,10 @@ class OnlineMXFP8Parameters(ParameterGroup):
                 )
             if self.scope != "all" and not self.enabled:
                 raise UsageError("online MXFP8 scope requires --online-mxfp8")
+        if self.requires_speculation and self.enabled:
+            root = context.root
+            if root is None or root.speculation is None:
+                raise UsageError(f"--online-mxfp8: {context.alias} requires speculation")
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
         eff_scope = self.effective_scope
@@ -457,3 +487,250 @@ class DraftQuantizationParameters(ParameterGroup):
         if self.markov_head_quantization is not None:
             parts.append(f"markov head {self.markov_head_quantization.upper()}")
         return [", ".join(parts)] if parts else []
+
+
+@dataclass(frozen=True)
+class TieredMoeOffloadParameters(ParameterGroup):
+    """3-tier (VRAM / Host RAM / NVMe) predictive MoE routed-expert offloading."""
+
+    default_group: ClassVar[str | None] = "capacity and compression"
+
+    enabled: bool = param(
+        False,
+        flag="--enable-offload",
+        manifest_key="tiered_moe_offload",
+        dict_key="tiered_moe_offload",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="disabled",
+        help="export one unified core containing both fixed-residency and tiered MoE offload "
+             "deployments sharing 4 KiB-aligned routed-expert slabs on disk (add --offload-only to "
+             "export only the offload deployment); enables tiered MoE offload directly on debug-serve and bench",
+        status_label=lambda v: "tiered MoE offload" if v else None,
+    )
+    offload_only: bool = param(
+        False,
+        flag="--offload-only",
+        manifest_key="offload_only",
+        dict_key="offload_only",
+        scope=ParameterScope.NONE,
+        default_label="disabled",
+        help="with --enable-offload on export: export only the tiered MoE offload deployment without "
+             "a resident deployment (for export GPUs smaller than the full resident model)",
+    )
+    predictor_mode: str = param(
+        "auto",
+        flag="--offload-predictor",
+        metavar="MODE",
+        choices=("auto", "learned", "direct", "none"),
+        manifest_key="offload_predictor",
+        dict_key="offload_predictor",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="auto",
+        help="lookahead predictor for tiered MoE offload: auto (use published or provided learned predictor, "
+             "else demand-only), learned (ShadowRecurDepthAttn + Embed-Reshaper), direct (zero-parameter router "
+             "projection), or none (demand-only)",
+    )
+    predictor_weights: str | None = param(
+        None,
+        flag="--offload-predictor-weights",
+        metavar="PATH",
+        value_type=str,
+        manifest_key="offload_predictor_weights",
+        dict_key="offload_predictor_weights",
+        scope=ParameterScope.DEPLOYMENT,
+        help="local safetensors path or hf://<repo>/<file>[@<rev>] URI for ShadowRecurDepthAttn weights and/or "
+             "knapsack priorities; omitted learned exports fetch the pinned checkpoint from "
+             "local-inference-lab/hyperflare-offload-predictors",
+    )
+    extents_dir: str | None = param(
+        None,
+        flag="--offload-extents-dir",
+        metavar="DIR",
+        value_type=str,
+        manifest_key="offload_extents_dir",
+        dict_key="offload_extents_dir",
+        scope=ParameterScope.NONE,
+        help="directory for packed 4 KiB-aligned external expert extent segments (reused across exports when matching)",
+    )
+    offloaded_expert_bytes: int = 0
+    default_predictor_model: str | None = None
+    default_max_concurrency: int = 4
+    default_draft_tokens: int = 3
+    default_speculative_token_capacity: int = 8
+
+    @property
+    def uses_shared_extents(self) -> bool:
+        """True when routed experts pack into or share 4 KiB-aligned extent slabs."""
+        return self.enabled or self.extents_dir is not None
+
+    def adjust_resolved(self, root: Any, context: ParameterContext) -> Any:
+        """Apply leaner concurrency and speculative defaults to offload deployments when omitted."""
+        if not self.enabled:
+            return root
+        if not self.offload_only and context.command == "export":
+            return root
+        explicit = context.explicit_flags
+        updates: dict[str, Any] = {}
+        max_concurrency = root.max_concurrency
+        if "--max-concurrency" not in explicit and max_concurrency > self.default_max_concurrency:
+            max_concurrency = self.default_max_concurrency
+            updates["max_concurrency"] = max_concurrency
+            if (
+                root.vision is not None
+                and root.vision.image_concurrency is not None
+                and root.vision.image_concurrency > max_concurrency
+            ):
+                updates["vision"] = replace(root.vision, image_concurrency=max_concurrency)
+        spec = root.speculation
+        if spec is not None and spec.draft_tokens > 0:
+            spec_updates: dict[str, Any] = {}
+            draft_tokens = spec.draft_tokens
+            if "--mtp-draft-tokens" not in explicit and draft_tokens > self.default_draft_tokens:
+                draft_tokens = self.default_draft_tokens
+                spec_updates["draft_tokens"] = draft_tokens
+            if "--speculative-token-capacity" not in explicit:
+                target_cap = max(draft_tokens + 1, self.default_speculative_token_capacity)
+                if spec.effective_token_capacity(max_concurrency) > target_cap:
+                    spec_updates["token_capacity"] = target_cap
+            if "--speculative-graph-budget" not in explicit and spec.packed_verification and spec.graph_budget is not None:
+                spec_updates["graph_budget"] = None
+            if spec_updates:
+                updates["speculation"] = replace(spec, **spec_updates)
+        return replace(root, **updates) if updates else root
+
+    def resolved_predictor_mode(self) -> str:
+        """Resolve ``auto`` to ``learned`` when weights or a published predictor exist, else ``none``."""
+        if self.predictor_mode != "auto":
+            return self.predictor_mode
+        if self.predictor_weights is not None or self.default_predictor_model is not None:
+            return "learned"
+        return "none"
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.offload_only and not self.enabled:
+            raise UsageError("--offload-only requires --enable-offload")
+        if self.offload_only and context.command is not None and context.command != "export":
+            raise UsageError("--offload-only is supported by ignition export only")
+        if not self.enabled:
+            if (
+                self.predictor_mode != "auto"
+                or self.predictor_weights is not None
+            ):
+                raise UsageError(
+                    "--offload-predictor and --offload-predictor-weights "
+                    "require --enable-offload"
+                )
+            if self.extents_dir is not None and any(
+                gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus
+            ):
+                raise UsageError("--offload-extents-dir requires SM120/SM121 packed FP4 experts")
+            return
+        if (
+            self.predictor_mode == "learned"
+            and self.predictor_weights is None
+            and self.default_predictor_model is None
+        ):
+            raise UsageError(
+                "--offload-predictor learned requires --offload-predictor-weights PATH "
+                "for models without a published predictor"
+            )
+        if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+            raise UsageError("--enable-offload requires SM120/SM121 packed FP4 experts")
+        root = context.root
+        if root is not None and root.mixed_prefill is not None and root.mixed_prefill.enabled:
+            raise UsageError("--enable-offload cannot accompany --mixed-prefill")
+
+    def unified_export_variants(
+        self, context: ParameterContext, *, kernel_cache, staging_dir=None,
+    ):
+        if not self.enabled or self.offload_only:
+            return None
+        from dataclasses import replace
+        import hashlib
+        from pathlib import Path
+
+        if self.extents_dir is not None:
+            extents_dir = self.extents_dir
+        elif staging_dir is not None:
+            extents_dir = str(Path(staging_dir) / "tiered-moe-extents")
+        else:
+            model_tag = context.recipe.name if context.recipe is not None else "model"
+            parts = [model_tag]
+            checkpoint = context.checkpoint
+            if checkpoint is not None:
+                key = hashlib.sha256(
+                    f"{checkpoint.alias}\0{checkpoint.repository}\0{checkpoint.revision}".encode()
+                ).hexdigest()[:16]
+                parts.append(key)
+            if context.world_size is not None:
+                parts.append(f"tp{context.world_size}")
+            extents_dir = str(Path(kernel_cache) / "tiered-moe-extents" / "-".join(parts))
+        resident = replace(
+            self,
+            enabled=False,
+            offload_only=False,
+            predictor_mode="auto",
+            predictor_weights=None,
+            extents_dir=extents_dir,
+        )
+        offload = replace(
+            self,
+            enabled=True,
+            offload_only=True,
+            extents_dir=extents_dir,
+        )
+        return (
+            (
+                "resident",
+                resident,
+                (
+                    "--enable-offload",
+                    "--offload-only",
+                    "--offload-predictor",
+                    "--offload-predictor-weights",
+                    "--offload-extents-dir",
+                ),
+                ("--offload-extents-dir", extents_dir),
+            ),
+            (
+                "offload",
+                offload,
+                (
+                    "--enable-offload",
+                    "--offload-only",
+                    "--offload-extents-dir",
+                ),
+                ("--enable-offload", "--offload-only", "--offload-extents-dir", extents_dir),
+            ),
+        )
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        if not self.enabled or self.offloaded_expert_bytes <= 0:
+            return weights_bytes
+        if not self.offload_only and getattr(context, "command", None) == "export":
+            return weights_bytes
+        world = getattr(context, "world_size", None)
+        return max(0, weights_bytes - self.offloaded_expert_bytes // (1 if world is None else max(1, world)))
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        if not self.enabled:
+            return ["--offload-extents-dir", self.extents_dir] if self.extents_dir is not None else []
+        args = ["--enable-offload"]
+        if self.offload_only:
+            args.append("--offload-only")
+        if self.predictor_mode != "auto":
+            args.extend(["--offload-predictor", self.predictor_mode])
+        if self.predictor_weights is not None:
+            args.extend(["--offload-predictor-weights", self.predictor_weights])
+        if self.extents_dir is not None:
+            args.extend(["--offload-extents-dir", self.extents_dir])
+        return args
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        if not self.enabled:
+            return ["shared slab extents"] if self.extents_dir is not None else []
+        mode = self.resolved_predictor_mode()
+        if not self.offload_only and getattr(context, "command", None) == "export":
+            return [f"unified resident + tiered MoE offload ({mode})"]
+        return [f"tiered MoE offload ({mode})"]

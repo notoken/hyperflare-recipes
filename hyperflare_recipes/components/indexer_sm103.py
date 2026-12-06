@@ -19,6 +19,7 @@ import weakref
 import torch
 
 _OWNERS = weakref.WeakValueDictionary()
+_TOPK_WORKSPACES = weakref.WeakKeyDictionary()
 _HANDLES = itertools.count()
 _PAGE_RECORDS = 64
 _RECORD_BYTES = 132
@@ -49,7 +50,6 @@ class Sm103SparseIndexer:
         from flashinfer.experimental.deepgemm_dense_mqa import paged_mqa
         from flashinfer.topk_varlen.kernels.gvr2_topk_host import workspace_bytes
 
-        self.workspace_bytes = workspace_bytes()
         rows, heads, dim = query.shape
         if scores is not None:
             raise ValueError("SM103 index selection does not return scores for context-parallel ranks")
@@ -67,6 +67,12 @@ class Sm103SparseIndexer:
         self.page_table = page_table.expand(rows, -1) if page_table.shape[0] == 1 else page_table
         if self.page_table.shape[0] != rows:
             raise ValueError("index selection needs one page table row per query row or one shared row")
+        # GLM index selections sharing an arena run serially; GVR2 restores its status words at exit.
+        self.topk_workspace = _TOPK_WORKSPACES.get(workspace) if workspace is not None else None
+        if self.topk_workspace is None:
+            self.topk_workspace = torch.zeros(workspace_bytes(), dtype=torch.uint8, device=query.device)
+            if workspace is not None:
+                _TOPK_WORKSPACES[workspace] = self.topk_workspace
         self.topk = output.shape[1]
         self.width = page_table.shape[1] * _PAGE_RECORDS
         if paged_mqa.paged_logits_stride(self.width) != self.width:
@@ -106,13 +112,12 @@ class Sm103SparseIndexer:
 
     def __call__(self, query=None, weights=None, page_table=None, lengths=None, active_width=None, *, cache=None):
         device = self.cache.device if query is None else query.device
-        workspace = torch.zeros(self.workspace_bytes, dtype=torch.uint8, device=device)
         logits = torch.empty((self.rows, self.width), dtype=torch.float32, device=device)
         if self.query is not None:
             _select(self.query, self.weights, self.cache, self.page_table, self.lengths, self.output, logits,
-                    workspace, self.handle)
+                    self.topk_workspace, self.handle)
             return self.output
         output = torch.full((self.rows, self.topk), -1, dtype=torch.int32, device=query.device)
         pages = page_table.expand(self.rows, -1) if page_table.shape[0] == 1 else page_table
-        _select(query, weights, self.cache if cache is None else cache, pages, lengths, output, logits, workspace, self.handle)
+        _select(query, weights, self.cache if cache is None else cache, pages, lengths, output, logits, self.topk_workspace, self.handle)
         return output

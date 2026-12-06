@@ -162,15 +162,18 @@ def _metadata(Slots, Live, Lengths, Pending, Positions, Active, Delta, Tokens, I
 
 @triton.jit
 def _residual_checkpoint(Source, Saved, Rope, SavedRope, Slots, Active, Cu,
-                         StateRows, SAVED_STRIDE: tl.constexpr, ROPE_STRIDE: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4):
+                         StateRows, SAVED_STRIDE: tl.constexpr, ROPE_STRIDE: tl.constexpr, BLOCK: tl.constexpr,
+                         SLOTS: tl.constexpr = 4, RESIDUAL: tl.constexpr = 10240,
+                         SINGLE_ROW: tl.constexpr = False):
     row, tile = tl.program_id(0), tl.program_id(1)
     channel = tile * BLOCK + tl.arange(0, BLOCK)
     slot = tl.load(Slots + row)
     state_row = tl.load(StateRows + slot * 8, (slot >= 0) & (slot < SLOTS), other=0)
     begin, end = tl.load(Cu + row), tl.load(Cu + row + 1)
     active = (tl.load(Active + row) != 0) & (slot >= 0) & (slot < SLOTS) & (end > begin)
-    value = tl.load(Source + (end - 1) * 10240 + channel, active & (channel < 10240), other=0)
-    tl.store(Saved + state_row * SAVED_STRIDE + channel, value, active & (channel < 10240))
+    src_row = 0 if SINGLE_ROW else (end - 1)
+    value = tl.load(Source + src_row * RESIDUAL + channel, active & (channel < RESIDUAL), other=0)
+    tl.store(Saved + state_row * SAVED_STRIDE + channel, value, active & (channel < RESIDUAL))
     if tile == 0:
         axes = tl.arange(0, 4)
         rope = tl.load(Rope + (end - 1) * 3 + axes, active & (axes < 3), other=-1)
@@ -199,7 +202,9 @@ def _rope_delta_checkpoint(Delta, Slots, Active, Cu, Positions, Rope, StateRows,
 @triton.jit
 def _hidden_checkpoint(Hidden, Saved, Delta, Sample, Slots, Active, Cu, Positions, Rope,
                        StateRows, SAVED_STRIDE: tl.constexpr, DELTA_STRIDE: tl.constexpr,
-                       PREFILL: tl.constexpr, POSITION_BLOCK: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4):
+                       PREFILL: tl.constexpr, POSITION_BLOCK: tl.constexpr, BLOCK: tl.constexpr,
+                       SLOTS: tl.constexpr = 4, HIDDEN: tl.constexpr = 2560,
+                       SINGLE_ROW: tl.constexpr = False):
     row = tl.program_id(0)
     channel = tl.arange(0, BLOCK)
     slot = tl.load(Slots + row)
@@ -207,9 +212,10 @@ def _hidden_checkpoint(Hidden, Saved, Delta, Sample, Slots, Active, Cu, Position
     valid = (tl.load(Active + row) != 0) & (slot >= 0) & (slot < SLOTS)
     begin, end = tl.load(Cu + row), tl.load(Cu + row + 1)
     valid &= end > begin
-    value = tl.load(Hidden + (end - 1) * 2560 + channel, valid & (channel < 2560), other=0)
-    tl.store(Sample + row * 2560 + channel, value, channel < 2560)
-    tl.store(Saved + state_row * SAVED_STRIDE + channel, value, valid & (channel < 2560))
+    hidden_row = 0 if SINGLE_ROW else (end - 1)
+    value = tl.load(Hidden + hidden_row * HIDDEN + channel, valid & (channel < HIDDEN), other=0)
+    tl.store(Sample + row * HIDDEN + channel, value, channel < HIDDEN)
+    tl.store(Saved + state_row * SAVED_STRIDE + channel, value, valid & (channel < HIDDEN))
     if PREFILL:
         position = tl.load(Positions + row)
         old_delta = tl.load(Delta + state_row * DELTA_STRIDE, valid, other=0)
@@ -222,7 +228,8 @@ def _hidden_checkpoint(Hidden, Saved, Delta, Sample, Slots, Active, Cu, Position
 
 @triton.jit
 def _resume_hidden(Saved, Sample, Slots, Epochs, Live, Generation, Status, Error, Consumed, Pending,
-                   StateRows, SAVED_STRIDE: tl.constexpr, CONSUMED_STRIDE: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4):
+                   StateRows, SAVED_STRIDE: tl.constexpr, CONSUMED_STRIDE: tl.constexpr, BLOCK: tl.constexpr,
+                   SLOTS: tl.constexpr = 4, HIDDEN: tl.constexpr = 2560):
     row = tl.program_id(0)
     channel = tl.arange(0, BLOCK)
     slot = tl.load(Slots + row)
@@ -237,8 +244,8 @@ def _resume_hidden(Saved, Sample, Slots, Epochs, Live, Generation, Status, Error
         tl.store(Status + slot, 3)
         tl.store(Error + slot, 33)
     value = tl.load(Saved + state_row * SAVED_STRIDE + channel,
-                    valid & ready & (channel < 2560), other=0)
-    tl.store(Sample + row * 2560 + channel, value, channel < 2560)
+                    valid & ready & (channel < HIDDEN), other=0)
+    tl.store(Sample + row * HIDDEN + channel, value, channel < HIDDEN)
 
 
 class PreparedDecoderState:
@@ -293,12 +300,16 @@ class PreparedDecoderState:
         self._metadata = compile_kernel(_metadata, args, (rows, 1, 1))
         self._hidden = self._rope_delta = self._residual = None
 
-    def prepare_hidden(self, hidden, sample):
+    def prepare_hidden(self, hidden, sample, *, single_row: bool = False):
+        if single_row and self.rows != 1:
+            raise ValueError("single-row hidden checkpoint requires a single-row prefill state")
+        hidden_size = self.pool.layout.geometry.hidden_size
         self._hidden = compile_kernel(_hidden_checkpoint,
             (hidden, self.pool.last_hidden, self.pool.rope_delta, sample, self.inputs.row_slot_ids,
              self.token_state.active, self.gdn.query_start_loc, self.token_state.positions, self.qsa.rope_positions,
              self.inputs.request_state_rows, self.pool.last_hidden.stride(0), self.pool.rope_delta.stride(0),
-             self.mode == "prefill", triton.next_power_of_2(self.tokens * 3), 4096, self.requests.capacity), (self.rows, 1, 1))
+             self.mode == "prefill", triton.next_power_of_2(self.tokens * 3), triton.next_power_of_2(hidden_size),
+             self.requests.capacity, hidden_size, single_row), (self.rows, 1, 1))
 
     def prepare_rope_delta(self):
         if self.mode != "prefill":
@@ -309,13 +320,17 @@ class PreparedDecoderState:
              self.pool.rope_delta.stride(0), triton.next_power_of_2(self.tokens * 3), self.requests.capacity),
             (self.rows, 1, 1))
 
-    def prepare_residual(self, residual):
+    def prepare_residual(self, residual, *, single_row: bool = False):
+        if single_row and self.rows != 1:
+            raise ValueError("single-row residual checkpoint requires a single-row prefill state")
         if self.pool.layout.speculative_tokens and self.maintain_draft_state:
+            residual_width = self.pool.layout.geometry.residual_width
             saved = self.pool.region("target_residual")
             rope = self.pool.region("target_residual_position")
             self._residual = compile_kernel(_residual_checkpoint,
                 (residual, saved, self.qsa.rope_positions, rope, self.inputs.row_slot_ids, self.token_state.active,
-                 self.gdn.query_start_loc, self.inputs.request_state_rows, saved.stride(0), rope.stride(0), 1024, self.requests.capacity), (self.rows, 10, 1))
+                 self.gdn.query_start_loc, self.inputs.request_state_rows, saved.stride(0), rope.stride(0), 1024,
+                 self.requests.capacity, residual_width, single_row), (self.rows, triton.cdiv(residual_width, 1024), 1))
 
     def functional(self, *, dynamic_inputs=False):
         if self.gdn is None:
@@ -372,15 +387,21 @@ class PreparedDecoderState:
                 inputs.row_generations[:self.rows], inputs.live_rows)
         device = inputs.token_ids.device
         gdn = DeltaMetadata.allocate(self.rows, device)
-        q = QSAMetadata.allocate(tokens=self.tokens, batch=self.rows,
-            context=inputs.page_tables.shape[1] * 64, device=device)
-        qsa = QSAMetadata(q.main_block_table, q.main_block_table, q.raw_state_slot_ids,
-            q.request_ids, q.query_positions, q.rope_positions, q.sequence_lengths,
-            gdn.query_start_loc, gdn.accepted_tokens, q.is_prefilling, q.slot_mapping)
-        qsa.request_ids.fill_(-1)
-        qsa.query_positions.fill_(-1)
-        qsa.rope_positions.fill_(-1)
-        qsa.slot_mapping.fill_(-1)
+        pages = inputs.page_tables.shape[1]
+        block_table = torch.empty((self.rows, pages), dtype=torch.int32, device=device)
+        qsa = QSAMetadata(
+            block_table,
+            block_table,
+            torch.empty((self.rows,), dtype=torch.int64, device=device),
+            torch.full((self.tokens,), -1, dtype=torch.int64, device=device),
+            torch.full((self.tokens,), -1, dtype=torch.int64, device=device),
+            torch.full((self.tokens, 3), -1, dtype=torch.int64, device=device),
+            torch.empty((self.rows,), dtype=torch.int32, device=device),
+            gdn.query_start_loc,
+            gdn.accepted_tokens,
+            torch.empty((self.rows,), dtype=torch.bool, device=device),
+            torch.full((self.tokens,), -1, dtype=torch.int64, device=device),
+        )
         ple = PLEMetadata(inputs.token_ids[:self.tokens], gdn.query_start_loc, history,
             gdn.convolution_slots, gdn.fresh, gdn.accepted_tokens, gdn.num_seqs, gdn.num_tokens)
         values = {f"gdn.{name}": getattr(gdn, name) for name in gdn.__dataclass_fields__}
@@ -397,7 +418,7 @@ class PreparedDecoderState:
             if self._runtime_rope_delta is not None:
                 self._launch_runtime(self._runtime_rope_delta, values)
         else:
-            sample = torch.empty((self.rows, 2560), dtype=hidden.dtype, device=hidden.device)
+            sample = torch.empty((self.rows, self.pool.layout.geometry.hidden_size), dtype=hidden.dtype, device=hidden.device)
             values = {**runtime.values, "hidden": hidden, "sample": sample, "residual": residual}
             self._launch_runtime(self._runtime_hidden, values)
         if self._runtime_residual is not None:
@@ -416,6 +437,8 @@ class PreparedDecoderState:
 class PreparedResume:
     """Sample directly from an exact restored prefix's final hidden vector."""
 
+    compilation_namespace_exclude = ("tiered_moe_offload", "tiered_moe_weights")
+
     def __init__(self, inputs, requests, pool, sample_hidden, logits, lm_head_weight,
                  completion, frame_index, submission_sequence, *, session, name,
                  local_logits=None, vocabulary_runtime=None, result_runtime=None, coordinator=None, sampling_workspace=None):
@@ -425,10 +448,12 @@ class PreparedResume:
         rows = sample_hidden.shape[0]
         if not 1 <= rows <= requests.capacity or logits.shape != (rows, requests.vocab_size):
             raise ValueError("resume hidden/logit row capacities must agree")
+        hidden_size = pool.layout.geometry.hidden_size
         self._gather = compile_kernel(_resume_hidden,
             (pool.last_hidden, sample_hidden, inputs.row_slot_ids, inputs.row_generations, inputs.live_rows,
              requests.generation, requests.status, requests.error_code, requests.consumed_tokens,
-             requests.pending_token, inputs.request_state_rows, pool.last_hidden.stride(0), requests.consumed_tokens.stride(0), 4096, requests.capacity),
+             requests.pending_token, inputs.request_state_rows, pool.last_hidden.stride(0), requests.consumed_tokens.stride(0),
+             triton.next_power_of_2(hidden_size), requests.capacity, hidden_size),
             (rows, 1, 1))
         self.sample_hidden = sample_hidden
         if vocabulary_runtime is None:

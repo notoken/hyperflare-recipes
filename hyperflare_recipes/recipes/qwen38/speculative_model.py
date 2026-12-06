@@ -29,7 +29,7 @@ class SpeculativePreparation:
                  workspaces, rotary, cache, table, session, completion, frame, sequence,
                  context, prefill_capacity, max_cache_pages,
                  runtime=None, vocabulary_runtime=None, result_runtime=None, qsa_gather_runtime=None,
-                 coordinator=None, verification_width=8, sampling_workspace=None):
+                 coordinator=None, verification_width=8, sampling_workspace=None, max_packed_tokens=None):
         self.collectives = dict(runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator)
         self.result_runtime = result_runtime
         self.qsa_gather_runtime = qsa_gather_runtime
@@ -38,19 +38,24 @@ class SpeculativePreparation:
         self.cache, self.table, self.session = cache, table, session
         self.completion, self.frame, self.sequence = completion, frame, sequence
         self.context, self.max_cache_pages = context, max_cache_pages
+        self.geometry = g = pool.layout.geometry
+        self.mtp_layer_idx = g.mtp_layer_idx
+        self.residual_width = g.residual_width
         device = pool.backing.device
         if type(verification_width) is not int or not 1 <= verification_width <= 8:
             raise ValueError("verification width must be between one and eight")
         self.verification_width = verification_width
         self.sampling_workspace = sampling_workspace
         b, w = requests.capacity, verification_width
-        self.verification_residual = torch.zeros((b * w, 10240), dtype=torch.bfloat16, device=device)
+        residual_tokens = b * w if max_packed_tokens is None else max(b, int(max_packed_tokens))
+        self.verification_residual = torch.zeros((residual_tokens, g.residual_width), dtype=torch.bfloat16, device=device)
         self.mtp_scratch = MTPScratch.allocate(prefill_capacity, requests.capacity, device, world_size=weights.shard.world_size,
-            hyperconnection_lowrank=mtp_weights.module.hyper_connection_mixer.input_mix_weight_down.weight.shape[0])
+            hyperconnection_lowrank=mtp_weights.module.hyper_connection_mixer.input_mix_weight_down.weight.shape[0],
+            geometry=g)
         # Feedback is consumed before the MTP mixer writes normalized activations.
         self.feedback_hidden = self.mtp_scratch.hyperconnection.normalized
         self.prefill_residual = scratch.residual
-        self.raw_backup = {name: torch.empty_like(getattr(cache[48], name)) for name in DRAFT_RAW_FIELDS}
+        self.raw_backup = {name: torch.empty_like(getattr(cache[g.mtp_layer_idx], name)) for name in DRAFT_RAW_FIELDS}
         self.previous_accepted = torch.ones(requests.capacity, dtype=torch.int32, device=device)
         self.candidates = torch.zeros((requests.capacity, 8), dtype=torch.int64, device=device)
         self.draft_tables = torch.full((requests.capacity, context // 64), -1, dtype=torch.int32, device=device)
@@ -59,8 +64,9 @@ class SpeculativePreparation:
         self.draft_rng_offset = torch.zeros(requests.capacity, dtype=torch.int64, device=device)
         # Verification records of every target GDN layer, indexed by model slot.
         heads = next(iter(pool.gdn.values())).recurrent.shape[1] if pool.gdn else 0
+        key_heads = g.linear_num_key_heads // weights.shard.world_size if pool.gdn else 0
         self.gdn_records = (GDNLayerRecords.allocate(pool.gdn, requests.capacity, device,
-                                                     key_heads=heads // 3, value_heads=heads)
+                                                     key_heads=key_heads, value_heads=heads)
                             if pool.gdn else None)
         self.owners, self.decoders, self.mtp_modules = [], [], []
 
@@ -71,11 +77,12 @@ class SpeculativePreparation:
     def buffers(self):
         return {"draft_page_tables": self.draft_tables}
 
-    def mtp(self, metadata, name, *, cache_only=False):
+    def mtp(self, metadata, name, *, cache_only=False, allow_triton_gate=False):
         module = PreparedMTP(self.mtp_weights, self.mtp_scratch.rows(metadata.tokens, metadata.rows),
-            metadata.token_ids, metadata.hidden, self.cache[48], metadata.qsa, self.rotary,
+            metadata.token_ids, metadata.hidden, self.cache[self.mtp_layer_idx], metadata.qsa, self.rotary,
             self.workspaces, output_indices=metadata.output_indices, session=self.session,
-            name=name, draft_tokens=7, max_cache_pages=self.max_cache_pages, cache_only=cache_only, **self.collectives)
+            name=name, draft_tokens=7, max_cache_pages=self.max_cache_pages, cache_only=cache_only,
+            allow_triton_gate=allow_triton_gate, **self.collectives)
         self.mtp_modules.append(module)
         return module
 
@@ -87,15 +94,16 @@ class SpeculativePreparation:
     def resume(self, resume):
         return resume
 
-    def round(self, batch, width, name):
-        operation = PreparedSpeculativeRound(self, batch, width, name, decoder_factory=PreparedDecoder)
+    def round(self, batch, width, name, *, target_token_capacity=None):
+        operation = PreparedSpeculativeRound(self, batch, width, name, decoder_factory=PreparedDecoder,
+            target_token_capacity=target_token_capacity)
         self.owners.append(operation)
         return operation
 
     def rebind_pages_for_preparation(self, cache):
         self.cache = cache
         for module in self.mtp_modules:
-            module.rebind_pages_for_preparation(cache[48])
+            module.rebind_pages_for_preparation(cache[self.mtp_layer_idx])
 
     def release_examples(self):
         self.scratch = self.mtp_scratch = self.feedback_hidden = self.prefill_residual = None
@@ -110,11 +118,11 @@ class PreparedPrefillAbsorption:
         self.owner, self.decoder = owner, decoder
         tokens, device = decoder.state.tokens, owner.pool.backing.device
         self.metadata = owner.draft_metadata(tokens, 1)
-        self.mtp = owner.mtp(self.metadata, f"{name}.mtp_absorb", cache_only=True)
+        self.mtp = owner.mtp(self.metadata, f"{name}.mtp_absorb", cache_only=True, allow_triton_gate=True)
         self.target_residual = (owner.prefill_residual[:tokens]
                                 if residual_output is None else residual_output)
         decoder.residual_output = self.target_residual
-        self.previous = torch.zeros((1, 10240), dtype=torch.bfloat16, device=device)
+        self.previous = torch.zeros((1, owner.residual_width), dtype=torch.bfloat16, device=device)
         self.previous_rope = torch.zeros((1, 3), dtype=torch.int64, device=device)
         self.before = torch.zeros(1, dtype=torch.int64, device=device)
         self.indices = torch.arange(tokens, device=device)
@@ -128,12 +136,25 @@ class PreparedPrefillAbsorption:
         self.mtp.release_outputs()
         return self
 
+    def _compiled_stages_with_pre_begin(self, pre_begin=None):
+        from .staged import build_decoder_stages
+
+        return build_decoder_stages(
+            self.decoder,
+            pre_begin=pre_begin,
+            absorption=self,
+            variant=getattr(self, "compilation_variant", "shared"),
+        )
+
+    def compiled_stages(self):
+        return self._compiled_stages_with_pre_begin()
+
     def __call__(self):
         o, decoder = self.owner, self.decoder
         slots = o.inputs.row_slot_ids[:1]
         safe = slots.long().clamp(0, o.requests.capacity - 1)
         before = o.requests.consumed_tokens[safe]
-        previous = torch.empty((1, 10240), dtype=torch.bfloat16, device=slots.device)
+        previous = torch.empty((1, o.residual_width), dtype=torch.bfloat16, device=slots.device)
         previous_rope = torch.empty((1, 3), dtype=torch.int64, device=slots.device)
         state_rows = o.inputs.request_state_rows[safe, 0]
         gather_rows(o.pool.region("target_residual"), state_rows, previous)
@@ -167,22 +188,28 @@ class PreparedPrefillAbsorption:
 class PreparedSpeculativeRound:
     """One graph contains every draft, all target rows, acceptance and state commit."""
 
-    def __init__(self, owner, batch, width, name, *, decoder_factory, residual_output=None):
+    def __init__(self, owner, batch, width, name, *, decoder_factory, residual_output=None,
+                 target_token_capacity=None):
         self.owner, self.batch, self.width = owner, batch, width
         if not 1 <= width <= owner.verification_width:
             raise ValueError("round exceeds prepared verification scratch capacity")
+        tokens = batch * width if target_token_capacity is None else target_token_capacity
+        if type(tokens) is not int or not batch <= tokens <= batch * width:
+            raise ValueError("packed verification capacity must cover the request batch within its width bounds")
+        self.target_token_capacity = tokens
         device = owner.pool.backing.device
         self.token_limits = owner.inputs.query_lengths[:batch]
         self.state = PreparedVerificationState(owner.inputs, owner.requests, owner.pool,
-            owner.candidates, owner.previous_accepted, width=width, rows=batch, token_limits=self.token_limits)
-        scratch = owner.scratch.rows(batch * width, batch * width)
-        self.target_residual = (owner.verification_residual[:batch * width]
+            owner.candidates, owner.previous_accepted, width=width, rows=batch, token_limits=self.token_limits,
+            target_token_capacity=tokens)
+        scratch = owner.scratch.rows(tokens, tokens)
+        self.target_residual = (owner.verification_residual[:tokens]
                                 if residual_output is None else residual_output)
         qsa_shard = (
             dict(qsa_gather_runtime=owner.qsa_gather_runtime, qsa_shard_mode="group")
             if (residual_output is None
                 and getattr(owner, "qsa_gather_runtime", None) is not None
-                and batch * width <= 128
+                and tokens <= 128
                 and owner.context % (64 * owner.weights.shard.world_size) == 0)
             else {}
         )
@@ -195,11 +222,11 @@ class PreparedSpeculativeRound:
         owner.decoders.append(getattr(self.decoder, "forward", self.decoder))
         self.draft_metadata = owner.draft_metadata(batch, batch)
         self.draft = owner.mtp(self.draft_metadata, f"{name}.draft") if width > 1 else None
-        self.absorb_metadata = owner.draft_metadata(batch * width, batch)
+        self.absorb_metadata = owner.draft_metadata(tokens, batch)
         self.absorb = owner.mtp(self.absorb_metadata, f"{name}.absorb", cache_only=True)
         self.before = torch.zeros(batch, dtype=torch.int64, device=device)
         self.pending = torch.zeros(batch, dtype=torch.int64, device=device)
-        self.previous = torch.zeros((batch, 10240), dtype=torch.bfloat16, device=device)
+        self.previous = torch.zeros((batch, owner.residual_width), dtype=torch.bfloat16, device=device)
         self.previous_rope = torch.zeros((batch, 3), dtype=torch.int64, device=device)
         self.rope_delta = torch.zeros(batch, dtype=torch.int64, device=device)
         self.active = torch.zeros(batch, dtype=torch.bool, device=device)
@@ -222,8 +249,16 @@ class PreparedSpeculativeRound:
         if self.operations is not None:
             return
         o, b, w = self.owner, self.batch, self.width
+        device = o.pool.backing.device
         slots, epochs = o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b]
-        target = PreparedSpeculativeDistributions(self.decoder.scratch.logits.view(b, w, -1),
+        if self.target_token_capacity == b * w:
+            logits_example = self.decoder.scratch.logits.view(b, w, -1)
+            tokens_example = self.state.token_ids.view(b, w)
+        else:
+            logits_example = torch.zeros((b, w, o.requests.vocab_size),
+                dtype=self.decoder.scratch.logits.dtype, device=device)
+            tokens_example = torch.zeros((b, w), dtype=torch.int64, device=device)
+        target = PreparedSpeculativeDistributions(logits_example,
             o.requests, slots, epochs, o.inputs.live_rows, self.drafts, token_limits=self.token_limits)
         proposals = tuple(PreparedDraftDistribution(self.draft.scratch.logits.view(b, 1, -1),
             o.requests, slots, epochs, o.inputs.live_rows, self.drafts, prefix_offset=index,
@@ -239,8 +274,8 @@ class PreparedSpeculativeRound:
         prepare_sampling_broadcasts(proposals, verify, collectives=o.collectives, session=o.session,
                                     name=self.name, result_runtime=getattr(o, "result_runtime", None))
         commit = PreparedSpeculativeCommit(o.requests, verify.output,
-            self.state.token_ids.view(b, w), slots, epochs, o.inputs.live_rows,
-            o.completion, o.frame, o.sequence, logits=self.decoder.scratch.logits.view(b, w, -1), rng=o.rng,
+            tokens_example, slots, epochs, o.inputs.live_rows,
+            o.completion, o.frame, o.sequence, logits=logits_example, rng=o.rng,
             draft_context_lag=1, token_limits=self.token_limits)
         commit.prepare()
         self.state.prepare_commit(commit.emitted_count, commit.consumed_before,
@@ -248,9 +283,10 @@ class PreparedSpeculativeRound:
         model_commit = tuple(self.state._commit)
         if o.gdn_records is not None and w > 1:
             heads = o.gdn_records.delta.shape[2]
+            key_heads = o.geometry.linear_num_key_heads // o.weights.shard.world_size
             model_commit += (PreparedGDNCommit(o.pool.backing,
                 {layer: state.recurrent for layer, state in o.pool.gdn.items()}, o.gdn_records, self.state.gdn,
-                commit.emitted_count, key_heads=heads // 3, value_heads=heads),)
+                commit.emitted_count, key_heads=key_heads, value_heads=heads),)
         self.operations = (target, proposals, verify, commit, model_commit)
 
     def functional(self, *, session, dynamic_inputs=False):
@@ -299,13 +335,15 @@ class PreparedSpeculativeRound:
         active = ((rows < inputs.live_rows[0]) & (slots >= 0) & (slots < o.requests.capacity)
             & (o.requests.generation[safe] == inputs.row_generations[:b]) & (o.requests.status[safe] == 1))
         before, pending = o.requests.consumed_tokens[safe], o.requests.pending_token[safe]
-        previous = torch.empty((b, 10240), dtype=torch.bfloat16, device=slots.device)
+        residual_width = getattr(o, "residual_width", 10240)
+        mtp_layer_idx = getattr(o, "mtp_layer_idx", 48)
+        previous = torch.empty((b, residual_width), dtype=torch.bfloat16, device=slots.device)
         previous_rope = torch.empty((b, 3), dtype=torch.int64, device=slots.device)
         rope_delta = torch.empty((b,), dtype=torch.int64, device=slots.device)
         gather_rows(o.pool.region("target_residual"), inputs.request_state_rows[safe, 0], previous)
         gather_rows(o.pool.region("target_residual_position"), inputs.request_state_rows[safe, 0], previous_rope)
         delta = gather_rows(o.pool.rope_delta, inputs.request_state_rows[safe, 0], rope_delta)
-        raw_backup = {name: getattr(o.cache[48], name).clone() for name in DRAFT_RAW_FIELDS}
+        raw_backup = {name: getattr(o.cache[mtp_layer_idx], name).clone() for name in DRAFT_RAW_FIELDS}
         drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=slots.device)
         draft_valid = torch.zeros((b, w - 1), dtype=torch.bool, device=slots.device)
         draft_probabilities = torch.empty((b, w - 1, o.requests.vocab_size), dtype=torch.float32, device=slots.device)
@@ -345,8 +383,12 @@ class PreparedSpeculativeRound:
         runtime = self.state.begin_runtime(candidates, inputs)
         hidden, logits, auxiliary, records = (self.decoder(runtime) if packing is None
                                                else self.decoder(runtime, packing))
+        cu = runtime.gdn.query_start_loc[:b].long()
+        idx = (cu[:, None] + columns[None, :]).clamp(0, self.target_token_capacity - 1)
+        logits_bw = logits[idx]
+        tokens_bw = runtime.ple.token_ids[idx]
         target_scratch = bind_scratch(target.layout, device=slots.device)
-        target_probs = target.run(target_scratch, logits.view(b, w, -1), candidates=drafts, slots=slots,
+        target_probs = target.run(target_scratch, logits_bw, candidates=drafts, slots=slots,
             generations=inputs.row_generations[:b], live_rows=inputs.live_rows, token_limits=token_limits)
         verify_scratch = bind_scratch(
             PreparedStochasticVerification.scratch_layout(b, w, o.requests.vocab_size, consume_inputs=True),
@@ -354,23 +396,29 @@ class PreparedSpeculativeRound:
         acceptance = verify.run(verify_scratch, draft_probabilities, target_probs, target_scratch["valid"],
                                 consume_inputs=True, drafts=drafts, draft_valid=draft_valid, slots=slots,
                                 generations=inputs.row_generations[:b], live_rows=inputs.live_rows, token_limits=token_limits)
-        committed = commit(logits.view(b, w, -1), acceptance=acceptance,
-                           inputs=runtime.ple.token_ids.view(b, w),
+        committed = commit(logits_bw, acceptance=acceptance,
+                           inputs=tokens_bw,
                            slots=slots, generations=inputs.row_generations[:b],
                            live_rows=inputs.live_rows, token_limits=token_limits)
         self.state.commit_runtime(runtime, hidden, auxiliary.residual, committed.emitted_count)
         if self.gdn_commit is not None:
             self.gdn_commit(committed.emitted_count, records=records, metadata=runtime.gdn)
         for name, backup in raw_backup.items():
-            getattr(o.cache[48], name).copy_(backup)
-        residual = auxiliary.residual.view(b, w, 10240)
-        hidden = torch.cat((previous[:, None, :], residual[:, :-1]), dim=1)
-        rope = torch.cat((previous_rope[:, None, :], runtime.qsa.rope_positions.view(b, w, 3)[:, :-1]), dim=1)
+            getattr(o.cache[mtp_layer_idx], name).copy_(backup)
+        residual_bw = auxiliary.residual[idx]
+        rope_bw = runtime.qsa.rope_positions[idx]
+        absorb_hidden = torch.cat((previous[:, None, :], residual_bw[:, :-1]), dim=1)
+        absorb_rope = torch.cat((previous_rope[:, None, :], rope_bw[:, :-1]), dim=1)
         metadata = self.absorb_metadata.set(slots, committed.emitted_count.long(), before - 1,
-            runtime.ple.token_ids, hidden, rope, o.draft_tables, capacity=w)
+            tokens_bw, absorb_hidden, absorb_rope, o.draft_tables, capacity=w)
         self.absorb(metadata.token_ids, metadata.hidden, metadata.qsa, metadata.output_indices)
         if packing is not None:
             return auxiliary.mixed
+
+    def compiled_stages(self):
+        from .staged import build_speculative_stages
+
+        return build_speculative_stages(self, variant=getattr(self, "compilation_variant", "shared"))
 
     def __call__(self):
         return self.run()

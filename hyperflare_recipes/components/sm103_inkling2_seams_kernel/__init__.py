@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 
 import torch
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
 from hyperflare_recipes.components.sm103 import is_sm103
 
@@ -77,9 +78,10 @@ def prepare(kernel_cache: Path | None = None, device=None):
 
 def loaded_if_ready(device=None):
     """Return the SM103 seam extension if already loaded or safely buildable on an SM103 device, else None."""
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+        return None
     if _LOADED_MODULE is not None:
         return _LOADED_MODULE
-    import torch
 
     if device is None:
         if not torch.cuda.is_available():
@@ -97,30 +99,3 @@ def loaded_if_ready(device=None):
     except RuntimeError:
         return None
     return initialize(device=target)
-
-
-# The capture worker traces this operator with fake tensors. The preparing process
-# owns the loaded extension and launches it with the live request buffers.
-torch.library.define(
-    "flare::sm103_speculative_commit",
-    "(Tensor generation, Tensor(a!) status, Tensor(b!) error_code, Tensor(c!) consumed, "
-    "Tensor(d!) generated, Tensor(e!) pending, Tensor max_new, Tensor eos_ids, Tensor eos_count, "
-    "Tensor(f!) counter, Tensor(g!) histogram, Tensor(h!)? rng_generation, Tensor(i!)? rng_offset, "
-    "Tensor slots, Tensor generations, Tensor live_rows, Tensor inputs, Tensor tokens, Tensor proposed, "
-    "Tensor accepted, Tensor offered, Tensor valid, Tensor rng_increment, Tensor? accepted_survival, "
-    "Tensor? limits, Tensor? copy_offered_mask, Tensor(j!)? records, Tensor(k!)? survival, "
-    "Tensor? frame, Tensor? sequence, Tensor(l!) emitted_ids, Tensor(m!) committed_ids, "
-    "Tensor(n!) emitted_count, Tensor(o!) accepted_count, Tensor(p!) accepted_drafts, "
-    "Tensor(q!) column, Tensor(r!) consumed_before, Tensor(s!) generated_before, "
-    "Tensor(t!) history_before, int vocab_size, int token_capacity, int draft_context_lag) -> ()",
-)
-
-
-@torch.library.impl("flare::sm103_speculative_commit", "cuda")
-def _speculative_commit(generation, *args):
-    prepare(device=generation.device).launch_fused_speculative_commit_pdl(generation, *args)
-
-
-@torch.library.register_fake("flare::sm103_speculative_commit")
-def _speculative_commit_fake(*args):
-    return None

@@ -162,9 +162,9 @@ def test_sm103_staging_returns_explicit_rows_for_each_invocation(monkeypatch):
     owner.output = None
     owner.plan = SimpleNamespace(handle=1, query=SimpleNamespace(routed_inputs=False, integrated_routing=False), contract=moe_sm103.TRTLLM_CONTRACT)
     owner.workspace_nbytes = 128
-    owner.buffer_layouts = (((1,), torch.int32),) * 18
+    owner.buffer_layouts = (((1,), torch.int32),) * 17
     layouts = list(owner.buffer_layouts)
-    layouts[1], layouts[13], layouts[17] = ((6,), torch.int32), ((8, 8), torch.bfloat16), ((2, 0), torch.bfloat16)
+    layouts[1], layouts[13], layouts[16] = ((6,), torch.int32), ((8, 8), torch.bfloat16), ((2, 0), torch.bfloat16)
     owner.buffer_layouts = tuple(layouts)
     seen = []
     monkeypatch.setattr(moe_sm103, "_experts_out", lambda *args: seen.append(args))

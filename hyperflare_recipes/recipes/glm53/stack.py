@@ -290,6 +290,7 @@ class PreparedDecoder:
                  metadata: DecoderMetadata, *, mode, runtime, vocabulary_runtime, coordinator, session, name,
                  workspace, progress=None, feedback=None, max_cache_pages=None, context=None, kda_records=None,
                  scoring=None, vision=None, row_shard_prefill=False, row_shard_attention=False, row_shard_exchange=None,
+                 kda_templates=None, mla_templates=None,
                  boundary_runtime=None, sharded_feedback=False, sample=True):
         if not sample and mode != "prefill":
             raise ValueError("GLM non-sampling decoder requires prefill mode")
@@ -301,6 +302,9 @@ class PreparedDecoder:
         if metadata.sample_indices.shape != scratch.hidden.shape[:1]:
             raise ValueError("GLM sample indices and hidden-output capacities differ")
         self.weights, self.scratch, self.state, self.metadata = weights, scratch, state, metadata
+        from hyperflare_recipes.components.tiered_moe_offload import TieredMoeRuntime
+
+        self._tiered_moe = TieredMoeRuntime.from_weights(weights)
         self.tokens, self.blocks, self.sample_rows = (scratch.embedding.shape[0],
             scratch.mla.index.page_table.shape[1], scratch.hidden.shape[0])
         self.mode = mode
@@ -457,8 +461,8 @@ class PreparedDecoder:
                     mla=mla_row_shard_scratch if use_row_shard_mla else scratch.mla,
                     attention_output=scratch.attention_output[:rows], mlp_output=scratch.mlp_output[:rows])
 
-        kda_templates: dict[object, dict[str, object]] = {}
-        mla_templates: dict[object, dict[str, object]] = {}
+        kda_templates = {} if kda_templates is None else kda_templates
+        mla_templates = {} if mla_templates is None else mla_templates
         if use_row_shard_kda or use_row_shard_mla:
             # Share one transient full-head weight template per distinct layer weight format for
             # tuning only; projections drop their references at finalization so zero replicated
@@ -471,10 +475,16 @@ class PreparedDecoder:
                 name=name, workspace=workspace, pipelined=self.pipelined, device=self.device,
             )
         self.layers = []
+        n_layers = len(language.layers)
         for index, (module, layer_weights, layer_state) in enumerate(zip(
                 language.layers, weights.layers, state.layers, strict=True)):
             indexed = module.block_type == "indexed_attention"
             layer_rs_attn = (use_row_shard_mla and indexed) or (use_row_shard_kda and not indexed)
+            next_indexed = index + 1 < n_layers and language.layers[index + 1].block_type == "indexed_attention"
+            next_layer_rs_attn = (
+                index + 1 < n_layers
+                and ((use_row_shard_mla and next_indexed) or (use_row_shard_kda and not next_indexed))
+            )
             layer_template = None
             if layer_rs_attn:
                 if indexed:
@@ -502,6 +512,7 @@ class PreparedDecoder:
                 kda_records=None if kda_records is None or indexed else kda_records.layer(index),
                 pipelined=self.pipelined,
                 row_shard_attention=layer_rs_attn,
+                next_row_shard_attention=next_layer_rs_attn,
                 replicated_attention=layer_template,
                 runtime_weights=layer_rs_attn,
                 full_attention_input=full_attention_input if (self.pipelined and indexed and not use_row_shard_mla) else None,
@@ -520,9 +531,23 @@ class PreparedDecoder:
         if self.weight_gather is not None and (self.pipelined or self.weight_gather.async_roce):
             from .decoder import _collect_plans
 
-            for layer in self.layers:
-                self.weight_gather.register_parallel(
-                    workspace, _collect_plans(layer.attention, layer.mlp_hc, layer.mlp))
+            for index, layer in enumerate(self.layers):
+                next_layer = self.layers[index + 1] if index + 1 < len(self.layers) else None
+                overlaps_weight_gather = (
+                    self.pipelined
+                    or getattr(layer, "row_shard_kda", False)
+                    or getattr(layer, "row_shard_mla", False)
+                    or (
+                        next_layer is not None
+                        and (
+                            getattr(next_layer, "row_shard_kda", False)
+                            or getattr(next_layer, "row_shard_mla", False)
+                        )
+                    )
+                )
+                if overlaps_weight_gather:
+                    self.weight_gather.register_parallel(
+                        workspace, _collect_plans(layer.attention, layer.mlp_hc, layer.mlp))
 
         if (self.need_final_norm and (self.pipelined or self.shard_rows is not None)
                 and self.contiguous_shards and self.scoring is None
@@ -582,6 +607,8 @@ class PreparedDecoder:
     def __call__(self, metadata, *, records=None):
         language = self.weights.tree.model.language_model
         embedded = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.recurrent.num_tokens)
+        if self._tiered_moe is not None and self.mode == "decode":
+            self._tiered_moe.embed_prefetch(embedded, metadata.recurrent.num_tokens)
         if self.vision is not None:
             self.vision.inject(metadata, embedded)
         if self.pipelined:

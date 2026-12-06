@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import cache, partial
+from weakref import WeakKeyDictionary
 
 import torch
 import triton
@@ -37,7 +38,7 @@ from b12x.preparation import (
 )
 from b12x.preparation.types import plan_from_handle, require_prepared
 
-from ignition.preparation.persistent import persistent_empty, persistent_zeros
+from ignition.preparation.persistent import active_core_storage, persistent_empty, persistent_zeros
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
@@ -267,11 +268,24 @@ class RoutedExpertsQuery:
     intermediate_size: int
     top_k: int
     routed_inputs: bool = False
+
+
+@dataclass(frozen=True)
+class TrtllmRoutedExpertsQuery(RoutedExpertsQuery):
+    """TRT-LLM routes within its multi-tile capacity or reduces finalized rows in token order."""
+
     integrated_routing: bool = False
 
 
+@dataclass(frozen=True)
+class W4A16RoutedExpertsQuery(RoutedExpertsQuery):
+    """Exact CuTe-DSL W4A16 routed-expert invocation, including reserved overlap SMs."""
+
+    reserve_sms: int = 0
+
+
 @cache
-def _trtllm_tactics(query: RoutedExpertsQuery):
+def _trtllm_tactics(query: TrtllmRoutedExpertsQuery):
     from flashinfer.tllm_enums import ActivationType, DtypeTrtllmGen, Fp8QuantizationType, WeightLayout
 
     configs = _trtllm().trtllm_get_valid_moe_configs(
@@ -306,13 +320,13 @@ def _w4a16_tactics(query: RoutedExpertsQuery):
 
 
 TRTLLM_CONTRACT = native_contract(component_id="flare.moe.sm103_trtllm_nvfp4",
-                                  query_type=RoutedExpertsQuery, tactics=_trtllm_tactics,
-                                  semantic_version=4)
+                                  query_type=TrtllmRoutedExpertsQuery, tactics=_trtllm_tactics,
+                                  semantic_version=5)
 # Bump a contract's semantic version whenever its tactic space or launch semantics change,
 # so cached selections from earlier spaces are never looked up.
 W4A16_CONTRACT = native_contract(component_id="flare.moe.sm103_cute_w4a16",
-                                 query_type=RoutedExpertsQuery, tactics=_w4a16_tactics,
-                                 semantic_version=3)
+                                 query_type=W4A16RoutedExpertsQuery, tactics=_w4a16_tactics,
+                                 semantic_version=4)
 
 
 def _aligned(nbytes):
@@ -375,13 +389,15 @@ def compile_route_quantization(tokens, hidden, top_k, ordinal):
 
 @triton.jit
 def _reduce_routes(Rows, Permuted, Weights, Shared, Out, HIDDEN: tl.constexpr, TOP_K: tl.constexpr,
-                   BLOCK: tl.constexpr, ADD_SHARED: tl.constexpr):
+                   BLOCK: tl.constexpr, ADD_SHARED: tl.constexpr, IDENTITY: tl.constexpr):
     """Out = BF16(BF16(sum_k weight * FC2 row) + shared), routes summed in trtllm-gen's order."""
     token = tl.program_id(0).to(tl.int64)
     columns = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     total = tl.zeros((BLOCK,), dtype=tl.float32)
     for route in tl.static_range(TOP_K):
-        row = tl.load(Permuted + token * TOP_K + route).to(tl.int64)
+        row = token * TOP_K + route
+        if not IDENTITY:
+            row = tl.load(Permuted + row).to(tl.int64)
         weight = tl.load(Weights + token * TOP_K + route)
         total += weight * tl.load(Rows + row * HIDDEN + columns, mask=(row >= 0) & (weight != 0), other=0.).to(tl.float32)
     routed = total.to(tl.bfloat16).to(tl.float32)
@@ -396,12 +412,12 @@ register_native_triton_jit(_reduce_routes)
 
 
 @program_cache(scope="preparation")
-def compile_route_reduction(tokens, hidden, top_k, ordinal, add_shared=True):
+def compile_route_reduction(tokens, hidden, top_k, ordinal, add_shared=True, identity=False):
     """Warm the routed-row reduction that folds trtllm-gen's finalize into the shared-expert sum."""
     with torch.cuda.device(ordinal):
         return _reduce_routes.warmup(torch.bfloat16, torch.int32, torch.float32, torch.bfloat16,
                                      torch.bfloat16, HIDDEN=hidden, TOP_K=top_k, BLOCK=_REDUCE_BLOCK,
-                                     ADD_SHARED=add_shared, grid=(tokens, hidden // _REDUCE_BLOCK), num_warps=4)
+                                     ADD_SHARED=add_shared, IDENTITY=identity, grid=(tokens, hidden // _REDUCE_BLOCK), num_warps=4)
 
 
 def _route_reduction_job(query, ordinal):
@@ -409,14 +425,17 @@ def _route_reduction_job(query, ordinal):
                              query.num_tokens, query.hidden_size, query.top_k, ordinal)
 
 
-def _initialize_route_buffers(query, buffers, device):
-    if query.routed_inputs:
-        if query.integrated_routing:
-            # A one-expert finalize writes each FC2 result back to its input route.
-            torch.arange(query.num_tokens * query.top_k, dtype=torch.int32, device=device, out=buffers[2])
-            buffers[3].fill_(1)
-        else:
-            buffers[16].fill_(1)
+_CORE_UNIT_WEIGHTS = WeakKeyDictionary()
+
+
+def _unit_weights(tokens, device):
+    storage = active_core_storage()
+    if storage is None:
+        return torch.ones((tokens, 1), dtype=torch.float32, device=device)
+    by_size = _CORE_UNIT_WEIGHTS.setdefault(storage, {})
+    if tokens not in by_size:
+        by_size[tokens] = persistent_empty((tokens, 1), dtype=torch.float32, device=device).fill_(1)
+    return by_size[tokens]
 
 
 class _TrtllmNvfp4State:
@@ -431,7 +450,7 @@ class _TrtllmNvfp4State:
 
     implementation = "trtllm_nvfp4"
 
-    def __init__(self, experts: TrtllmNvfp4Experts, query: RoutedExpertsQuery, tactic):
+    def __init__(self, experts: TrtllmNvfp4Experts, query: TrtllmRoutedExpertsQuery, tactic):
         from flashinfer.tllm_enums import ActivationType, RoutingInputMode, RoutingMethodType
 
         self.experts, self.query, self.tactic = experts, query, [int(tactic[0]), int(tactic[1])]
@@ -447,10 +466,11 @@ class _TrtllmNvfp4State:
         tokens = query.num_tokens
         if query.routed_inputs:
             tokens *= query.top_k
+            self.unit_weights = _unit_weights(tokens, experts.device)
             self.routed_quantize = load_programs(compile_route_quantization(
                 query.num_tokens, query.hidden_size, query.top_k, ordinal))
             self.routed_reduction = load_programs(compile_route_reduction(
-                query.num_tokens, query.hidden_size, query.top_k, ordinal, False))
+                query.num_tokens, query.hidden_size, query.top_k, ordinal, False, query.integrated_routing))
         self.staged = None
         self._prepare_buffer_layout(tokens)
 
@@ -481,8 +501,7 @@ class _TrtllmNvfp4State:
             workspace_bytes = int(torch.from_dlpack(size).item())
             self.buffer_layouts = (((workspace_bytes,), torch.uint8),)
             if q.routed_inputs:
-                self.buffer_layouts += ((tuple(rows.shape), rows.dtype), ((tokens,), torch.int32),
-                                        (tuple(weights.shape), weights.dtype))
+                self.buffer_layouts += ((tuple(rows.shape), rows.dtype),)
             return
         metadata = trtllm_moe_allocate_routing_metadata(ids, num_experts=q.num_experts, top_k=top_k,
             local_expert_offset=0, num_local_experts=q.num_experts, tile_n=self.tactic[0],
@@ -491,13 +510,12 @@ class _TrtllmNvfp4State:
         body = self._native(values, scales, ids, weights, unfinalized, False, metadata.tensors(), prepare=True)
         body = [item if isinstance(item, torch.Tensor) else torch.from_dlpack(item) for item in body]
         layouts = [(tuple(t.shape), t.dtype) for t in (*metadata.tensors(), *body,
-            weights if q.routed_inputs else weights[:0], unfinalized)]
+            unfinalized)]
         layouts[3] = ((0,), torch.float32)
         self.buffer_layouts = tuple(layouts)
 
     def allocate_buffers(self, device):
         buffers = [torch.empty(shape, dtype=dtype, device=device) for shape, dtype in self.buffer_layouts]
-        _initialize_route_buffers(self.query, buffers, device)
         return buffers
 
     def scratch_bytes(self):
@@ -514,7 +532,7 @@ class _TrtllmNvfp4State:
         if q.routed_inputs:
             self.routed_quantize[(triton.cdiv(tokens, 4), triton.cdiv(hidden, 1024), 1)](
                 a, topk_ids, e.input_global_scale, values, scales, tokens, hidden, q.top_k)
-            topk_ids, topk_weights = topk_ids.view(tokens, 1), buffers[3 if q.integrated_routing else 16]
+            topk_ids, topk_weights = topk_ids.view(tokens, 1), self.unit_weights
         else:
             self.quantize(a, e.input_global_scale, values, scales, 16, False, False, False, False, True, 0)
         scales = scales[:tokens * hidden // 16].view(torch.float8_e4m3fn).view(tokens, hidden // 16)
@@ -536,20 +554,23 @@ class _TrtllmNvfp4State:
             return
         if self.query.integrated_routing:
             self._launch(a, topk_ids, topk_weights, output, scratch, True, buffers)
-            rows, permuted = buffers[1:3]
+            rows, permuted = buffers[1], topk_ids
         else:
             rows, permuted = self.stage_rows(a, topk_ids, topk_weights, scratch, buffers)
         tokens, hidden = output.shape
         self.routed_reduction[(tokens, hidden // _REDUCE_BLOCK, 1)](
-            rows, permuted, topk_weights, output, output, hidden, self.query.top_k, _REDUCE_BLOCK, False)
+            rows, permuted, topk_weights, output, output, hidden, self.query.top_k, _REDUCE_BLOCK, False,
+            self.query.integrated_routing)
 
     def stage_rows(self, a, topk_ids, topk_weights, scratch, buffers=None):
         """Run quantization, routing, FC1 and FC2, keeping the unreduced FC2 rows for ``reduce``."""
+        if self.query.integrated_routing:
+            raise ValueError("integrated trtllm-gen routing finalizes FC2 rows inside the MoE call")
         bound = buffers is None
         if bound and self.staged is not None:
             raise RuntimeError("SM103 routed rows were staged twice without a reduction")
         buffers = self.allocate_buffers(a.device) if buffers is None else buffers
-        result = self._launch(a, topk_ids, topk_weights, buffers[17], scratch, False, buffers)
+        result = self._launch(a, topk_ids, topk_weights, buffers[16], scratch, False, buffers)
         rows, permuted = (t if isinstance(t, torch.Tensor) else torch.from_dlpack(t)
                           for t in (result[0], result[2]))
         if (rows.ndim != 2 or rows.shape[1] != self.query.hidden_size or not rows.is_contiguous()
@@ -566,7 +587,7 @@ class _TrtllmNvfp4State:
             (rows, permuted, _), self.staged = self.staged, None
         tokens, hidden = output.shape
         self.reduction[(tokens, hidden // _REDUCE_BLOCK, 1)](
-            rows, permuted, topk_weights, shared, output, hidden, self.query.top_k, _REDUCE_BLOCK, True)
+            rows, permuted, topk_weights, shared, output, hidden, self.query.top_k, _REDUCE_BLOCK, True, False)
 
 
 class _CuteW4A16State:
@@ -578,7 +599,7 @@ class _CuteW4A16State:
 
     implementation = "cute_w4a16"
 
-    def __init__(self, experts: CuteW4A16Experts, query: RoutedExpertsQuery, tactic):
+    def __init__(self, experts: CuteW4A16Experts, query: W4A16RoutedExpertsQuery, tactic):
         from flashinfer.fused_moe.cute_dsl.blackwell.moe_w4a16 import launch_w4a16_moe
         from flashinfer.tllm_enums import ActivationType
 
@@ -606,7 +627,8 @@ class _CuteW4A16State:
                                                   buffers[-2], buffers[-1])
         self.launch(a, topk_ids, topk_weights, e.w13, e.w13_scale, e.w13_alpha,
                     e.w2, e.w2_scale, e.w2_alpha, q.num_experts, q.num_experts, 0, output,
-                    use_fused_finalize=False, enable_pdl=True, tactic=self.tactic, **clamp, **options)
+                    use_fused_finalize=False, enable_pdl=True, tactic=self.tactic,
+                    reserve_sms=q.reserve_sms, **clamp, **options)
 
 
 def _state_type(experts):
@@ -617,22 +639,36 @@ def _state_type(experts):
     raise TypeError("SM103 routed experts require FlashInfer-prepared expert storage")
 
 
-def plan_routed_experts(experts: Sm103Experts, *, tokens: int, top_k: int):
+def plan_routed_experts(experts: Sm103Experts, *, tokens: int, top_k: int, reserve_sms: int = 0):
     """Declare one exact-shape native routed-expert operator for ``experts``."""
+    if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
+        raise ValueError("reserve_sms must be a non-negative integer")
     contract, state_type = _state_type(experts)
-    nvfp4 = isinstance(experts, TrtllmNvfp4Experts)
-    routed_inputs = nvfp4 and experts.input_global_scale.numel() > 1
-    native_rows = tokens * top_k if routed_inputs else tokens
-    integrated_routing = nvfp4 and native_rows > _trtllm().trtllm_moe_max_da_multi_tile_tokens(experts.num_experts)
-    query = RoutedExpertsQuery(experts.kind, int(tokens), experts.num_experts, experts.hidden_size,
-                               experts.intermediate_size, int(top_k), routed_inputs, integrated_routing)
+    if state_type is _CuteW4A16State:
+        query = W4A16RoutedExpertsQuery(
+            experts.kind, int(tokens), experts.num_experts, experts.hidden_size,
+            experts.intermediate_size, int(top_k), False, reserve_sms=reserve_sms,
+        )
+    else:
+        # trtllm-gen NVFP4 runs non-cooperative multi-tile routing and Static/CLC batched GEMMs
+        # without an SM-reservation knob, so TRTLLM_CONTRACT does not split cache keys on reserve_sms.
+        routed_inputs = experts.input_global_scale.numel() > 1
+        native_rows = tokens * top_k if routed_inputs else tokens
+        # The multi-tile routing API accepts at most 512 experts.
+        integrated_routing = experts.num_experts > 512 or (
+            native_rows > _trtllm().trtllm_moe_max_da_multi_tile_tokens(experts.num_experts)
+        )
+        query = TrtllmRoutedExpertsQuery(
+            experts.kind, int(tokens), experts.num_experts, experts.hidden_size,
+            experts.intermediate_size, int(top_k), routed_inputs, integrated_routing=integrated_routing,
+        )
     jobs = ((lambda tactic, detected: (_route_reduction_job(query, detected.ordinal),))
             if state_type is _TrtllmNvfp4State else (lambda tactic, detected: ()))
     if query.routed_inputs:
         jobs = lambda tactic, detected: (
             _route_reduction_job(query, detected.ordinal),
             CompileJob.create("hyperflare_recipes.components.moe_sm103:compile_route_reduction",
-                query.num_tokens, query.hidden_size, query.top_k, detected.ordinal, False),
+                query.num_tokens, query.hidden_size, query.top_k, detected.ordinal, False, query.integrated_routing),
             CompileJob.create("hyperflare_recipes.components.moe_sm103:compile_route_quantization",
                 query.num_tokens, query.hidden_size, query.top_k, detected.ordinal))
     return native_plan(contract=contract, query=query, device=experts.device,
@@ -823,6 +859,8 @@ class Sm103RoutedExperts:
 
         if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
             raise ValueError("reserve_sms must be a non-negative integer")
+        if isinstance(workspace, ScratchArena):
+            reserve_sms = workspace.resolve_reserve_sms(reserve_sms)
 
         if a4_prefill:
             raise ValueError("SM103 routed experts do not provide A4 prefill for A16 experts")
@@ -838,7 +876,14 @@ class Sm103RoutedExperts:
         self.preparation_arena = workspace
         self.source, self.output, self.scratch = source, output, None
         self.output_source = output
-        self.plan = plan_routed_experts(experts, tokens=source.shape[0], top_k=ids.shape[1])
+        self.plan = plan_routed_experts(
+            experts, tokens=source.shape[0], top_k=ids.shape[1], reserve_sms=reserve_sms
+        )
+        # CuTe-DSL W4A16 launches persistent grouped GEMMs sized by (active_sms - reserve_sms).
+        # trtllm-gen NVFP4 launches non-cooperative multi-tile routing and Static/CLC GEMMs
+        # without an SM-reservation parameter, so it does not register a cooperative SM budget.
+        if isinstance(workspace, ScratchArena) and isinstance(experts, CuteW4A16Experts):
+            workspace.register_cooperative_plan(self.plan, reserve_sms=reserve_sms)
         plan = self.plan
 
         def prepare_call(state):
@@ -877,7 +922,6 @@ class Sm103RoutedExperts:
 
     def _local_buffers(self, source):
         buffers = [torch.empty(shape, dtype=dtype, device=source.device) for shape, dtype in self.buffer_layouts]
-        _initialize_route_buffers(self.plan.query, buffers, source.device)
         return buffers
 
     @property
@@ -909,7 +953,7 @@ class Sm103RoutedExperts:
                 raise ValueError("functional staged experts require source, expert IDs, and route weights")
             scratch = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=source.device)
             buffers = self._local_buffers(source)
-            _experts_out(source, ids, weights, buffers[17], scratch, buffers, self.plan.handle, True)
+            _experts_out(source, ids, weights, buffers[16], scratch, buffers, self.plan.handle, True)
             return StagedRoutedExperts(source, ids, weights, scratch, buffers)
         return self.binding.stage_rows()
 
