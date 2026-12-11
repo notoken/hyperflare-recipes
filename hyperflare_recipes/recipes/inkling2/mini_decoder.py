@@ -75,7 +75,13 @@ class PreparedLoopLayer(PreparedLayer):
 
     def _build_experts(self, source, weights, routes, *, tokens, mode, session, workspace, name, example):
         del source, routes, mode, session, workspace, name, example
-        return PreparedSiTUExperts(weights.experts, tokens=tokens, top_k=self.text.experts_per_token)
+        # The router invocation lets a single-row visit select its routes in the
+        # preparation launch rather than in the router's own launch. The split-K
+        # router performs its own selection and declares no projection logits, so
+        # this visit keeps its own launch there.
+        router = None if self.router is None else self.router.fused_invocation()
+        return PreparedSiTUExperts(weights.experts, tokens=tokens,
+                                   top_k=self.text.experts_per_token, router=router)
 
     def forward(self, state, metadata, cross_pass=None, verify_batch=None):
         t, m = self.text, metadata
